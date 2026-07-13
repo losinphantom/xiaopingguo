@@ -48,7 +48,7 @@ export function renderAccountRow(parent, account, { selected = false } = {}) {
 
   const emailCell = element("td", "account-email", account.email || "");
   const boundCell = document.createElement("td");
-  boundCell.append(statusBadge(Boolean(account.bound), "已绑定", "未绑定"));
+  boundCell.append(statusBadge(Boolean(account.bound), "TikTok 已绑定", "TikTok 未绑定"));
   const tokenCell = document.createElement("td");
   tokenCell.append(statusBadge(account.tokenValid !== false, "可用", "已失效"));
   const refreshCell = element("td", "account-refresh", account.lastRefreshTime || "尚未刷新");
@@ -56,7 +56,7 @@ export function renderAccountRow(parent, account, { selected = false } = {}) {
   actionsCell.append(
     actionButton("reveal", "查看", account.id),
     actionButton("mail", "邮件", account.id),
-    actionButton("toggle-bound", account.bound ? "取消绑定" : "标记绑定", account.id),
+    actionButton("toggle-bound", account.bound ? "取消 TikTok 绑定" : "标记 TikTok 绑定", account.id),
     actionButton("delete", "删除", account.id),
   );
 

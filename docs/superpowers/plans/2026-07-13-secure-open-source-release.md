@@ -492,14 +492,14 @@ def test_rotated_token_is_persisted_before_graph_read(service_factory):
 - [ ] **步骤 3：编写绑定域名和验证码测试**
 
 ```python
-@pytest.mark.parametrize("sender", ["noreply@openai.com", "verify@tm.openai.com"])
-def test_trusted_openai_sender(sender):
-    assert is_openai_sender(sender) is True
+@pytest.mark.parametrize("sender", ["noreply@tiktok.com", "verify@account.tiktok.com"])
+def test_trusted_tiktok_sender(sender):
+    assert is_tiktok_sender(sender) is True
 
 
-@pytest.mark.parametrize("sender", ["openai.com@evil.test", "user@notopenai.com"])
-def test_spoofed_openai_sender(sender):
-    assert is_openai_sender(sender) is False
+@pytest.mark.parametrize("sender", ["tiktok.com@evil.test", "user@nottiktok.com"])
+def test_spoofed_tiktok_sender(sender):
+    assert is_tiktok_sender(sender) is False
 ```
 
 - [ ] **步骤 4：运行测试验证失败**

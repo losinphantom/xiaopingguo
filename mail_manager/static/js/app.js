@@ -150,7 +150,7 @@ export async function updateBound({ api, state, id, bound }) {
 
 
 export async function checkBound({ api, state, ids }) {
-  validateIdBatch(ids, 20, "绑定检测");
+  validateIdBatch(ids, 20, "TikTok 绑定检测");
   const result = await api.post("/api/accounts/check-bound", { ids });
   await loadAccounts({ api, state });
   return result;
@@ -517,7 +517,7 @@ export function bootstrap(doc = document, api = new ApiClient()) {
       } else if (button.dataset.action === "toggle-bound") {
         await run(
           () => updateBound({ api, state, id, bound: !account.bound }),
-          "绑定状态已更新",
+          "TikTok 绑定状态已更新",
         );
         renderAccounts();
       } else if (button.dataset.action === "delete") {
@@ -598,11 +598,11 @@ export function bootstrap(doc = document, api = new ApiClient()) {
   doc.querySelector("#check-bound").addEventListener("click", async () => {
     const ids = [...selectedIds];
     if (ids.length === 0 || ids.length > 20) {
-      setStatus(status, "绑定检测需选择 1–20 个账号", "error");
+      setStatus(status, "TikTok 绑定检测需选择 1–20 个账号", "error");
       return;
     }
     try {
-      await run(() => checkBound({ api, state, ids }), "绑定检测完成");
+      await run(() => checkBound({ api, state, ids }), "TikTok 绑定检测完成");
       renderAccounts();
     } catch {
       // The status region already contains the actionable API error.
@@ -613,7 +613,7 @@ export function bootstrap(doc = document, api = new ApiClient()) {
     try {
       const result = await run(
         () => api.post("/api/accounts/random-unbound", {}),
-        "已随机选择未绑定账号",
+        "已随机检测到 TikTok 绑定账号",
       );
       if (result === STALE_RESULT) {
         return;

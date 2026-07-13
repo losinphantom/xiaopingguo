@@ -27,6 +27,13 @@ test("published HTML contains no inline executable content", async () => {
 });
 
 
+test("published HTML labels binding status as TikTok binding", async () => {
+  const html = await fs.readFile(path.join(STATIC_ROOT, "index.html"), "utf8");
+
+  expect(html).toContain("检测 TikTok 绑定");
+  expect(html).toContain("TikTok 已绑定");
+});
+
 test("static modules contain no dangerous DOM or storage sinks", async () => {
   const files = await readJavaScript();
 

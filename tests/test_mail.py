@@ -469,10 +469,11 @@ def test_verification_code_requires_context_and_keyword_filter(
 @pytest.mark.parametrize(
     ("address", "bound"),
     [
-        ("noreply@openai.com", True),
-        ("noreply@mail.openai.com", True),
-        ("noreply@openai.com.evil.test", False),
-        ("noreply@notopenai.com", False),
+        ("noreply@tiktok.com", True),
+        ("noreply@account.tiktok.com", True),
+        ("noreply@tiktok.com.evil.test", False),
+        ("noreply@nottiktok.com", False),
+        ("noreply@openai.com", False),
     ],
 )
 def test_binding_uses_parsed_sender_domain_not_subject(address, bound):
@@ -480,7 +481,7 @@ def test_binding_uses_parsed_sender_domain_not_subject(address, bound):
         [
             {
                 "id": "m",
-                "subject": "Official OpenAI account binding",
+                "subject": "Official TikTok account binding",
                 "from": {"emailAddress": {"address": address}},
                 "receivedDateTime": "2026-07-13T07:00:00Z",
                 "bodyPreview": "",
@@ -563,7 +564,7 @@ def test_random_unbound_uses_five_safe_candidates_and_returns_metadata_only():
             {
                 "id": "m",
                 "subject": "",
-                "from": {"emailAddress": {"address": "hello@openai.com"}},
+                "from": {"emailAddress": {"address": "hello@account.tiktok.com"}},
                 "receivedDateTime": "2026-07-13T07:00:00Z",
                 "bodyPreview": "",
                 "body": {"contentType": "text", "content": ""},

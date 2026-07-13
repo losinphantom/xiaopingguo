@@ -552,7 +552,7 @@ class MailService:
         _validate_account_id(account_id)
         _validate_result_limit(message_limit)
         messages = self.list_mail(account_id, "inbox", message_limit, access)
-        bound = any(_is_openai_sender(message["sender"]) for message in messages)
+        bound = any(_is_tiktok_sender(message["sender"]) for message in messages)
         if not self._repository.set_bound(
             account_id, bound, _as_utc(self._clock()), access
         ):
@@ -721,12 +721,12 @@ def _extract_contextual_code(text: str) -> str | None:
     return None
 
 
-def _is_openai_sender(sender: str) -> bool:
+def _is_tiktok_sender(sender: str) -> bool:
     _, address = parseaddr(sender)
     if not address or "@" not in address:
         return False
     domain = address.rsplit("@", 1)[1].casefold()
-    return domain == "openai.com" or domain.endswith(".openai.com")
+    return domain == "tiktok.com" or domain.endswith(".tiktok.com")
 
 
 def _invalid_response():
