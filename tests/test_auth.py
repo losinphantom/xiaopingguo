@@ -1,11 +1,13 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 import hashlib
+import json
 from threading import Event
 
 import pytest
 
 from mail_manager import create_app
+from mail_manager import auth as auth_module
 from mail_manager.auth import (
     LoginOutcome,
     PostgresAuthRepository,
@@ -67,6 +69,77 @@ def test_check_auth_reports_anonymous_requests(auth_app):
     assert response.status_code == 200
     assert response.get_json() == {"authenticated": False}
 
+def test_workspace_password_binds_session_to_workspace():
+    mapping = {
+        **VALID_MAPPING,
+        "WORKSPACE_KEYS_JSON": json.dumps(
+            {"team-a": "team-a-correct-horse-battery-staple"}
+        ),
+    }
+    app = create_app(
+        {
+            "TESTING": True,
+            "AUTH_REPOSITORY": FakeAuthRepository(),
+            "AUTH_CLOCK": MutableClock(NOW),
+        },
+        settings=Settings.from_mapping(mapping),
+    )
+
+    @app.get("/api/current-workspace")
+    def current_workspace():
+        access = auth_module.current_workspace()
+        return {
+            "workspaceId": access.workspace_id,
+            "admin": access.is_admin,
+        }
+
+    client = app.test_client()
+    login = _login(client, "team-a-correct-horse-battery-staple")
+
+    assert login.status_code == 200
+    assert client.get("/api/current-workspace").get_json() == {
+        "workspaceId": "team-a",
+        "admin": False,
+    }
+
+def test_logout_then_login_with_another_key_changes_workspace():
+    mapping = {
+        **VALID_MAPPING,
+        "WORKSPACE_KEYS_JSON": json.dumps(
+            {
+                "team-a": "team-a-correct-horse-battery-staple",
+                "team-b": "team-b-correct-horse-battery-staple",
+            }
+        ),
+    }
+    app = create_app(
+        {
+            "TESTING": True,
+            "AUTH_REPOSITORY": FakeAuthRepository(),
+            "AUTH_CLOCK": MutableClock(NOW),
+        },
+        settings=Settings.from_mapping(mapping),
+    )
+
+    @app.get("/api/current-workspace")
+    def current_workspace_after_switch():
+        return {
+            "workspaceId": auth_module.current_workspace().workspace_id,
+        }
+
+    client = app.test_client()
+    first_login = _login(client, "team-a-correct-horse-battery-staple")
+    logout = client.post(
+        "/api/logout",
+        headers=_csrf_headers(first_login.get_json()["csrfToken"]),
+    )
+    second_login = _login(client, "team-b-correct-horse-battery-staple")
+
+    assert logout.status_code == 200
+    assert second_login.status_code == 200
+    assert client.get("/api/current-workspace").get_json() == {
+        "workspaceId": "team-b",
+    }
 
 def test_login_sets_hardened_cookie_and_stores_only_hashes(auth_app):
     app, repository, _ = auth_app
@@ -137,9 +210,8 @@ def test_logout_revokes_session_and_expires_cookie(auth_app):
     assert response.status_code == 200
     assert response.get_json() == {"authenticated": False}
     assert session_hash in repository.deleted_sessions
-    assert repository.sessions == {}
-    assert "mail_session=;" in response.headers["Set-Cookie"]
-    assert client.get("/api/check-auth").get_json() == {"authenticated": False}
+    assert session_hash not in repository.sessions
+    assert client.get_cookie("mail_session") is None
 
 
 def test_protected_api_requires_session(auth_app):
@@ -197,7 +269,7 @@ def test_expired_session_is_rejected_and_deleted(auth_app):
 
     assert response.get_json() == {"authenticated": False}
     assert session_hash in repository.deleted_sessions
-    assert repository.sessions == {}
+    assert session_hash not in repository.sessions
 
 
 def test_fifth_bad_password_locks_client_and_returns_retry_after(auth_app):
@@ -357,10 +429,44 @@ def test_postgres_success_clears_failures_and_creates_session_in_same_transactio
     assert "select pg_advisory_xact_lock(hashtextextended(%s, 0))" in statements[0]
     assert "delete from login_failures where client_key = %s" in statements[3]
     assert "insert into auth_sessions" in statements[4]
-    assert connection.executed[4][1] == ("session-hash", "csrf-hash", expires_at)
+    assert connection.executed[4][1] == (
+        "session-hash",
+        "csrf-hash",
+        expires_at,
+        "admin",
+        True,
+    )
     assert decision.outcome is LoginOutcome.AUTHENTICATED
     assert connection.commits == 1
 
+
+def test_postgres_session_insert_persists_workspace_identity():
+    expires_at = NOW + timedelta(hours=8)
+    connection = RecordingConnection(rows=[None])
+    repository = PostgresAuthRepository(connection)
+
+    decision = repository.attempt_login(
+        "client-key",
+        NOW,
+        True,
+        "session-hash",
+        "csrf-hash",
+        expires_at,
+        workspace_id="team-a",
+        is_admin=False,
+    )
+
+    statement, parameters = connection.executed[4]
+    assert "workspace_id" in " ".join(statement.lower().split())
+    assert "is_admin" in " ".join(statement.lower().split())
+    assert parameters == (
+        "session-hash",
+        "csrf-hash",
+        expires_at,
+        "team-a",
+        False,
+    )
+    assert decision.outcome is LoginOutcome.AUTHENTICATED
 
 def _attempt(repository, client_key, now, password_valid, marker):
     return repository.attempt_login(

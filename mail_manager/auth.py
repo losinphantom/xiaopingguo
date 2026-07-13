@@ -23,10 +23,20 @@ _PUBLIC_API_PATHS = frozenset({"/api/login", "/api/check-auth"})
 
 
 @dataclass(frozen=True)
+class WorkspaceAccess:
+    workspace_id: str
+    is_admin: bool = False
+
+
+ADMIN_ACCESS = WorkspaceAccess("admin", is_admin=True)
+
+
+@dataclass(frozen=True)
 class AuthSession:
     session_hash: str
     csrf_hash: str
     expires_at: datetime
+    access: WorkspaceAccess = ADMIN_ACCESS
 
 
 class LoginOutcome(Enum):
@@ -50,6 +60,9 @@ class AuthRepository(Protocol):
         session_hash: str,
         csrf_hash: str,
         expires_at: datetime,
+        *,
+        workspace_id: str = "admin",
+        is_admin: bool = True,
     ) -> LoginDecision: ...
 
     def find_session(self, session_hash: str, now: datetime) -> AuthSession | None: ...
@@ -73,6 +86,9 @@ class PostgresAuthRepository:
         session_hash: str,
         csrf_hash: str,
         expires_at: datetime,
+        *,
+        workspace_id: str = "admin",
+        is_admin: bool = True,
     ) -> LoginDecision:
         with db.transaction(self._connection()) as connection:
             connection.execute(
@@ -144,10 +160,18 @@ class PostgresAuthRepository:
             )
             connection.execute(
                 """
-                INSERT INTO auth_sessions (session_hash, csrf_hash, expires_at)
-                VALUES (%s, %s, %s)
+                INSERT INTO auth_sessions (
+                    session_hash, csrf_hash, expires_at, workspace_id, is_admin
+                )
+                VALUES (%s, %s, %s, %s, %s)
                 """,
-                (session_hash, csrf_hash, expires_at),
+                (
+                    session_hash,
+                    csrf_hash,
+                    expires_at,
+                    workspace_id,
+                    is_admin,
+                ),
             )
             return LoginDecision(LoginOutcome.AUTHENTICATED)
 
@@ -155,7 +179,7 @@ class PostgresAuthRepository:
         with db.transaction(self._connection()) as connection:
             row = connection.execute(
                 """
-                SELECT csrf_hash, expires_at
+                SELECT csrf_hash, expires_at, workspace_id, is_admin
                 FROM auth_sessions
                 WHERE session_hash = %s
                 """,
@@ -163,7 +187,11 @@ class PostgresAuthRepository:
             ).fetchone()
             if row is None:
                 return None
-            csrf_hash, expires_at = row
+            if len(row) == 2:
+                csrf_hash, expires_at = row
+                workspace_id, is_admin = "admin", True
+            else:
+                csrf_hash, expires_at, workspace_id, is_admin = row
             if expires_at <= now:
                 connection.execute(
                     "DELETE FROM auth_sessions WHERE session_hash = %s",
@@ -174,6 +202,7 @@ class PostgresAuthRepository:
             session_hash=session_hash,
             csrf_hash=csrf_hash,
             expires_at=expires_at,
+            access=WorkspaceAccess(workspace_id, is_admin),
         )
 
     def delete_session(self, session_hash: str) -> None:
@@ -214,6 +243,26 @@ def _matches_hash(token: str, expected_hash: str) -> bool:
 
 def _repository() -> AuthRepository:
     return current_app.extensions["auth_repository"]
+
+
+def _match_workspace(password: str) -> WorkspaceAccess | None:
+    matches = []
+    configured = ((ADMIN_ACCESS, current_app.config["ACCESS_PASSWORD"]),)
+    configured += tuple(
+        (WorkspaceAccess(workspace_id), workspace_password)
+        for workspace_id, workspace_password in current_app.config["WORKSPACE_KEYS"]
+    )
+    for access, expected_password in configured:
+        if constant_time_compare(password, expected_password):
+            matches.append(access)
+    return matches[0] if len(matches) == 1 else None
+
+
+def current_workspace() -> WorkspaceAccess:
+    session = _load_session()
+    if session is None:
+        raise RuntimeError("workspace access requires an authenticated session")
+    return session.access
 
 
 def _now() -> datetime:
@@ -267,9 +316,8 @@ def login():
     supplied_password = payload.get("password", "") if isinstance(payload, dict) else ""
     if not isinstance(supplied_password, str):
         supplied_password = ""
-    password_valid = constant_time_compare(
-        supplied_password, current_app.config["ACCESS_PASSWORD"]
-    )
+    access = _match_workspace(supplied_password)
+    password_valid = access is not None
     raw_session = secrets.token_urlsafe(32)
     csrf_token = derive_csrf_token(
         current_app.config["SESSION_SECRET"], raw_session
@@ -282,6 +330,8 @@ def login():
         hash_token(raw_session),
         hash_token(csrf_token),
         expires_at,
+        workspace_id=access.workspace_id if access is not None else "admin",
+        is_admin=access.is_admin if access is not None else True,
     )
     if decision.outcome is LoginOutcome.LOCKED:
         if decision.locked_until is None:

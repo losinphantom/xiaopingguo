@@ -2,6 +2,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     id BIGSERIAL PRIMARY KEY,
     email TEXT NOT NULL,
     email_normalized TEXT NOT NULL UNIQUE,
+    workspace_id TEXT NOT NULL DEFAULT 'admin',
     password_ciphertext TEXT NOT NULL,
     client_id TEXT NOT NULL,
     refresh_token_ciphertext TEXT NOT NULL,
@@ -20,6 +21,11 @@ CREATE TABLE IF NOT EXISTS accounts (
 
 CREATE INDEX IF NOT EXISTS accounts_status_idx
     ON accounts (bound, token_valid);
+ALTER TABLE accounts
+    ADD COLUMN IF NOT EXISTS workspace_id TEXT NOT NULL DEFAULT 'admin';
+
+CREATE INDEX IF NOT EXISTS accounts_workspace_id_idx
+    ON accounts (workspace_id, id);
 
 ALTER TABLE accounts
     ADD COLUMN IF NOT EXISTS refresh_lease_token TEXT;
@@ -35,6 +41,8 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
     session_hash TEXT PRIMARY KEY,
     csrf_hash CHAR(64) NOT NULL,
     expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    workspace_id TEXT NOT NULL DEFAULT 'admin',
+    is_admin BOOLEAN NOT NULL DEFAULT TRUE,
     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CHECK (length(trim(session_hash)) > 0),
     CHECK (expires_at > created_at)
@@ -42,6 +50,11 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
 
 CREATE INDEX IF NOT EXISTS auth_sessions_expires_at_idx
     ON auth_sessions (expires_at);
+ALTER TABLE auth_sessions
+    ADD COLUMN IF NOT EXISTS workspace_id TEXT NOT NULL DEFAULT 'admin';
+
+ALTER TABLE auth_sessions
+    ADD COLUMN IF NOT EXISTS is_admin BOOLEAN NOT NULL DEFAULT TRUE;
 
 CREATE TABLE IF NOT EXISTS login_failures (
     client_key TEXT PRIMARY KEY,

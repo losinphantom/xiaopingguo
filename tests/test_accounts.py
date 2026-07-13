@@ -9,6 +9,7 @@ from werkzeug.test import EnvironBuilder
 from mail_manager import create_app, db
 from mail_manager.accounts import (
     AccountsService,
+    AccountWorkspaceConflict,
     ExportLimitError,
     PostgresAccountRepository,
 )
@@ -100,6 +101,326 @@ def _account(email="new@example.test", **overrides):
     account.update(overrides)
     return account
 
+
+def test_workspace_account_list_only_returns_owned_accounts():
+    first = FakeStoredAccount(
+        id=1,
+        email="first@example.test",
+        email_normalized="first@example.test",
+        password_ciphertext="password-one",
+        client_id="client-one",
+        refresh_token_ciphertext="token-one",
+    )
+    first.workspace_id = "team-a"
+    second = FakeStoredAccount(
+        id=2,
+        email="second@example.test",
+        email_normalized="second@example.test",
+        password_ciphertext="password-two",
+        client_id="client-two",
+        refresh_token_ciphertext="token-two",
+    )
+    second.workspace_id = "team-b"
+    repository = FakeAccountRepository([first, second])
+    mapping = {
+        **VALID_MAPPING,
+        "WORKSPACE_KEYS_JSON": json.dumps(
+            {
+                "team-a": "team-a-correct-horse-battery-staple",
+                "team-b": "team-b-correct-horse-battery-staple",
+            }
+        ),
+    }
+    app = create_app(
+        {
+            "TESTING": True,
+            "AUTH_REPOSITORY": FakeAuthRepository(),
+            "AUTH_CLOCK": MutableClock(NOW),
+            "ACCOUNT_REPOSITORY": repository,
+            "CREDENTIAL_CIPHER": FakeCredentialCipher(),
+        },
+        settings=Settings.from_mapping(mapping),
+    )
+    client = app.test_client()
+    assert (
+        client.post(
+            "/api/login",
+            json={"password": "team-a-correct-horse-battery-staple"},
+        ).status_code
+        == 200
+    )
+
+    response = client.get("/api/accounts")
+
+    assert response.status_code == 200
+    assert [account["email"] for account in response.get_json()] == [
+        "first@example.test"
+    ]
+
+def test_admin_account_list_returns_all_workspaces():
+    repository = FakeAccountRepository(
+        [
+            FakeStoredAccount(
+                id=1,
+                email="first@example.test",
+                email_normalized="first@example.test",
+                password_ciphertext="password-one",
+                client_id="client-one",
+                refresh_token_ciphertext="token-one",
+                workspace_id="team-a",
+            ),
+            FakeStoredAccount(
+                id=2,
+                email="second@example.test",
+                email_normalized="second@example.test",
+                password_ciphertext="password-two",
+                client_id="client-two",
+                refresh_token_ciphertext="token-two",
+                workspace_id="team-b",
+            ),
+        ]
+    )
+    mapping = {
+        **VALID_MAPPING,
+        "WORKSPACE_KEYS_JSON": json.dumps(
+            {
+                "team-a": "team-a-correct-horse-battery-staple",
+                "team-b": "team-b-correct-horse-battery-staple",
+            }
+        ),
+    }
+    app = create_app(
+        {
+            "TESTING": True,
+            "AUTH_REPOSITORY": FakeAuthRepository(),
+            "AUTH_CLOCK": MutableClock(NOW),
+            "ACCOUNT_REPOSITORY": repository,
+            "CREDENTIAL_CIPHER": FakeCredentialCipher(),
+        },
+        settings=Settings.from_mapping(mapping),
+    )
+    client = app.test_client()
+    assert client.post(
+        "/api/login",
+        json={"password": VALID_MAPPING["ACCESS_PASSWORD"]},
+    ).status_code == 200
+
+    response = client.get("/api/accounts")
+
+    assert response.status_code == 200
+    assert [account["email"] for account in response.get_json()] == [
+        "first@example.test",
+        "second@example.test",
+    ]
+
+def test_workspace_import_assigns_current_workspace():
+    repository = FakeAccountRepository()
+    mapping = {
+        **VALID_MAPPING,
+        "WORKSPACE_KEYS_JSON": json.dumps(
+            {"team-a": "team-a-correct-horse-battery-staple"}
+        ),
+    }
+    app = create_app(
+        {
+            "TESTING": True,
+            "AUTH_REPOSITORY": FakeAuthRepository(),
+            "AUTH_CLOCK": MutableClock(NOW),
+            "ACCOUNT_REPOSITORY": repository,
+            "CREDENTIAL_CIPHER": FakeCredentialCipher(),
+        },
+        settings=Settings.from_mapping(mapping),
+    )
+    client = app.test_client()
+    login = client.post(
+        "/api/login",
+        json={"password": "team-a-correct-horse-battery-staple"},
+    )
+    csrf_token = login.get_json()["csrfToken"]
+
+    response = client.post(
+        "/api/accounts/import",
+        json={"accounts": [_account("owned@example.test")]},
+        headers={
+            "Origin": VALID_MAPPING["PUBLIC_ORIGIN"],
+            "X-CSRF-Token": csrf_token,
+        },
+    )
+
+    assert response.status_code == 200
+    assert repository.accounts[1].workspace_id == "team-a"
+
+def test_workspace_import_cannot_take_another_workspace_account():
+    existing = FakeStoredAccount(
+        id=1,
+        email="shared@example.test",
+        email_normalized="shared@example.test",
+        password_ciphertext="original-password",
+        client_id="original-client",
+        refresh_token_ciphertext="original-token",
+        workspace_id="team-b",
+    )
+    repository = FakeAccountRepository([existing])
+    mapping = {
+        **VALID_MAPPING,
+        "WORKSPACE_KEYS_JSON": json.dumps(
+            {"team-a": "team-a-correct-horse-battery-staple"}
+        ),
+    }
+    app = create_app(
+        {
+            "TESTING": True,
+            "AUTH_REPOSITORY": FakeAuthRepository(),
+            "AUTH_CLOCK": MutableClock(NOW),
+            "ACCOUNT_REPOSITORY": repository,
+            "CREDENTIAL_CIPHER": FakeCredentialCipher(),
+        },
+        settings=Settings.from_mapping(mapping),
+    )
+    client = app.test_client()
+    login = client.post(
+        "/api/login",
+        json={"password": "team-a-correct-horse-battery-staple"},
+    )
+    csrf_token = login.get_json()["csrfToken"]
+
+    response = client.post(
+        "/api/accounts/import",
+        json={"accounts": [_account("shared@example.test")]},
+        headers={
+            "Origin": VALID_MAPPING["PUBLIC_ORIGIN"],
+            "X-CSRF-Token": csrf_token,
+        },
+    )
+
+    assert response.status_code == 409
+    assert repository.accounts[1] == existing
+
+def test_workspace_cannot_reveal_another_workspace_account():
+    existing = FakeStoredAccount(
+        id=7,
+        email="private@example.test",
+        email_normalized="private@example.test",
+        password_ciphertext="private-password",
+        client_id="private-client",
+        refresh_token_ciphertext="private-token",
+        workspace_id="team-b",
+    )
+    cipher = FakeCredentialCipher()
+    cipher.add("private-password", "mailbox-password")
+    cipher.add("private-token", "refresh-token")
+    mapping = {
+        **VALID_MAPPING,
+        "WORKSPACE_KEYS_JSON": json.dumps(
+            {"team-a": "team-a-correct-horse-battery-staple"}
+        ),
+    }
+    app = create_app(
+        {
+            "TESTING": True,
+            "AUTH_REPOSITORY": FakeAuthRepository(),
+            "AUTH_CLOCK": MutableClock(NOW),
+            "ACCOUNT_REPOSITORY": FakeAccountRepository([existing]),
+            "CREDENTIAL_CIPHER": cipher,
+        },
+        settings=Settings.from_mapping(mapping),
+    )
+    client = app.test_client()
+    login = client.post(
+        "/api/login",
+        json={"password": "team-a-correct-horse-battery-staple"},
+    )
+
+    response = client.post(
+        "/api/accounts/7/reveal",
+        headers={
+            "Origin": VALID_MAPPING["PUBLIC_ORIGIN"],
+            "X-CSRF-Token": login.get_json()["csrfToken"],
+        },
+    )
+
+    assert response.status_code == 404
+    assert "mailbox-password" not in response.get_data(as_text=True)
+    assert cipher.decrypt_calls == []
+
+def test_workspace_scopes_export_update_and_delete_operations():
+    owned = FakeStoredAccount(
+        id=1,
+        email="owned@example.test",
+        email_normalized="owned@example.test",
+        password_ciphertext="owned-password",
+        client_id="owned-client",
+        refresh_token_ciphertext="owned-token",
+        workspace_id="team-a",
+    )
+    private = FakeStoredAccount(
+        id=2,
+        email="private@example.test",
+        email_normalized="private@example.test",
+        password_ciphertext="private-password",
+        client_id="private-client",
+        refresh_token_ciphertext="private-token",
+        workspace_id="team-b",
+    )
+    cipher = FakeCredentialCipher()
+    for ciphertext, plaintext in (
+        ("owned-password", "owned-password-value"),
+        ("owned-token", "owned-token-value"),
+        ("private-password", "private-password-value"),
+        ("private-token", "private-token-value"),
+    ):
+        cipher.add(ciphertext, plaintext)
+    repository = FakeAccountRepository([owned, private])
+    mapping = {
+        **VALID_MAPPING,
+        "WORKSPACE_KEYS_JSON": json.dumps(
+            {"team-a": "team-a-correct-horse-battery-staple"}
+        ),
+    }
+    app = create_app(
+        {
+            "TESTING": True,
+            "AUTH_REPOSITORY": FakeAuthRepository(),
+            "AUTH_CLOCK": MutableClock(NOW),
+            "ACCOUNT_REPOSITORY": repository,
+            "CREDENTIAL_CIPHER": cipher,
+            "ACCOUNTS_CLOCK": MutableClock(NOW),
+        },
+        settings=Settings.from_mapping(mapping),
+    )
+    client = app.test_client()
+    login = client.post(
+        "/api/login",
+        json={"password": "team-a-correct-horse-battery-staple"},
+    )
+    headers = {
+        "Origin": VALID_MAPPING["PUBLIC_ORIGIN"],
+        "X-CSRF-Token": login.get_json()["csrfToken"],
+    }
+
+    exported = client.post("/api/accounts/export", headers=headers)
+    records = [
+        json.loads(line)
+        for line in exported.get_data(as_text=True).splitlines()
+    ]
+    patched = client.patch(
+        "/api/accounts/2",
+        json={"bound": True},
+        headers=headers,
+    )
+    deleted = client.delete("/api/accounts/2", headers=headers)
+    batch_deleted = client.post(
+        "/api/accounts/delete-batch",
+        json={"ids": [1, 2]},
+        headers=headers,
+    )
+
+    assert [record["email"] for record in records] == ["owned@example.test"]
+
+    assert patched.status_code == 404
+    assert deleted.status_code == 404
+    assert batch_deleted.status_code == 404
+    assert set(repository.accounts) == {1, 2}
 
 def test_authenticated_account_list_returns_metadata_only(account_app):
     app, _, _ = account_app
@@ -618,7 +939,7 @@ def test_postgres_list_maps_rows_and_uses_no_secret_columns():
 
 
 def test_postgres_import_is_one_parameterized_transaction():
-    connection = RecordingConnection()
+    connection = RecordingConnection(rows=[(1,), (2,)])
     repository = PostgresAccountRepository(connection)
     accounts = [
         SimpleNamespace(
@@ -650,11 +971,35 @@ def test_postgres_import_is_one_parameterized_transaction():
         assert "bound =" not in normalized
         assert "password-ciphertext" not in statement
         assert "token-ciphertext" not in statement
-        assert len(parameters) == 5
+        assert len(parameters) == 6
+        assert parameters[-1] == "admin"
 
+
+def test_postgres_import_rejects_cross_workspace_conflict_atomically():
+    connection = RecordingConnection(rows=[None])
+    repository = PostgresAccountRepository(connection)
+    account = SimpleNamespace(
+        email="shared@example.test",
+        email_normalized="shared@example.test",
+        password_ciphertext="password-ciphertext",
+        client_id="client-id",
+        refresh_token_ciphertext="token-ciphertext",
+        workspace_id="team-a",
+    )
+
+    with pytest.raises(AccountWorkspaceConflict):
+        repository.upsert_accounts([account])
+
+    statement, parameters = connection.executed[0]
+    normalized = " ".join(statement.lower().split())
+    assert "where accounts.workspace_id = excluded.workspace_id" in normalized
+    assert "returning id" in normalized
+    assert parameters[-1] == "team-a"
+    assert connection.commits == 0
+    assert connection.rollbacks == 1
 
 def test_postgres_import_rolls_back_all_rows_on_second_failure():
-    connection = RecordingConnection(fail_at=1)
+    connection = RecordingConnection(rows=[(1,)], fail_at=1)
     repository = PostgresAccountRepository(connection)
     account = SimpleNamespace(
         email="person@example.test",
@@ -805,7 +1150,7 @@ def test_postgres_credentials_patch_and_deletes_are_parameterized():
 
 
 def test_postgres_update_rejects_dynamic_columns_outside_fixed_allowlist():
-    connection = RecordingConnection()
+    connection = RecordingConnection(rows=[(1,), (2,)])
     repository = PostgresAccountRepository(connection)
 
     with pytest.raises(ValueError, match="unsupported account field"):

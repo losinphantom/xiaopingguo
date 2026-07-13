@@ -23,6 +23,7 @@ class FakeAuthRepository:
         self.failure_updated_at = {}
         self.locked_until_by_client = {}
         self.deleted_sessions = []
+        self.session_access = {}
         self.decision_hook = None
         self._client_locks = {}
         self._locks_guard = Lock()
@@ -49,6 +50,9 @@ class FakeAuthRepository:
         session_hash,
         csrf_hash,
         expires_at,
+        *,
+        workspace_id="admin",
+        is_admin=True,
     ):
         from mail_manager.auth import LoginDecision, LoginOutcome
 
@@ -74,6 +78,7 @@ class FakeAuthRepository:
                     self.failure_updated_at.pop(client_key, None)
                     self.locked_until_by_client.pop(client_key, None)
                     self.sessions[session_hash] = (csrf_hash, expires_at)
+                    self.session_access[session_hash] = (workspace_id, is_admin)
                     decision = LoginDecision(LoginOutcome.AUTHENTICATED)
 
             hook = self.decision_hook
@@ -90,17 +95,22 @@ class FakeAuthRepository:
             self.delete_session(session_hash)
             return None
 
-        from mail_manager.auth import AuthSession
+        from mail_manager.auth import AuthSession, WorkspaceAccess
 
+        workspace_id, is_admin = self.session_access.get(
+            session_hash, ("admin", True)
+        )
         return AuthSession(
             session_hash=session_hash,
             csrf_hash=csrf_hash,
             expires_at=expires_at,
+            access=WorkspaceAccess(workspace_id, is_admin),
         )
 
     def delete_session(self, session_hash):
         self.deleted_sessions.append(session_hash)
         self.sessions.pop(session_hash, None)
+        self.session_access.pop(session_hash, None)
 
 
 @dataclass
@@ -111,6 +121,7 @@ class FakeStoredAccount:
     password_ciphertext: str
     client_id: str
     refresh_token_ciphertext: str
+    workspace_id: str = "admin"
     last_refresh_time: object = None
     bound: bool = False
     bound_at: object = None
@@ -126,7 +137,14 @@ class FakeAccountRepository:
         self.fail_import_at = None
         self.export_events = []
 
-    def list_accounts(self):
+    def list_accounts(self, access=None):
+        accounts = sorted(self.accounts.values(), key=lambda item: item.id)
+        if access is not None and not access.is_admin:
+            accounts = [
+                account
+                for account in accounts
+                if account.workspace_id == access.workspace_id
+            ]
         return [
             AccountMetadata(
                 id=account.id,
@@ -136,7 +154,7 @@ class FakeAccountRepository:
                 bound_at=account.bound_at,
                 token_valid=account.token_valid,
             )
-            for account in sorted(self.accounts.values(), key=lambda item: item.id)
+            for account in accounts
         ]
 
     def upsert_accounts(self, accounts):
@@ -155,6 +173,13 @@ class FakeAccountRepository:
                     ),
                     None,
                 )
+                if (
+                    existing is not None
+                    and existing.workspace_id != account.workspace_id
+                ):
+                    from mail_manager.accounts import AccountWorkspaceConflict
+
+                    raise AccountWorkspaceConflict
                 if existing is None:
                     account_id = max(self.accounts, default=0) + 1
                     self.accounts[account_id] = FakeStoredAccount(
@@ -164,6 +189,7 @@ class FakeAccountRepository:
                         password_ciphertext=account.password_ciphertext,
                         client_id=account.client_id,
                         refresh_token_ciphertext=account.refresh_token_ciphertext,
+                        workspace_id=account.workspace_id,
                     )
                     continue
                 self.accounts[existing.id] = replace(
@@ -179,25 +205,47 @@ class FakeAccountRepository:
             raise
         return len(incoming)
 
-    def get_credentials(self, account_id):
-        return self.accounts.get(account_id)
+    def get_credentials(self, account_id, access=None):
+        account = self.accounts.get(account_id)
+        if (
+            account is not None
+            and access is not None
+            and not access.is_admin
+            and account.workspace_id != access.workspace_id
+        ):
+            return None
+        return account
 
-    def iter_encrypted_credentials(self, limit, batch_size=100):
+    def iter_encrypted_credentials(self, limit, batch_size=100, access=None):
         self.export_events.append(("preflight", limit, batch_size))
-        if len(self.accounts) > limit:
+        accounts = sorted(self.accounts.values(), key=lambda item: item.id)
+        if access is not None and not access.is_admin:
+            accounts = [
+                account
+                for account in accounts
+                if account.workspace_id == access.workspace_id
+            ]
+        if len(accounts) > limit:
             from mail_manager.accounts import ExportLimitError
 
             raise ExportLimitError
 
         def generate():
-            for account in sorted(self.accounts.values(), key=lambda item: item.id):
+            for account in accounts:
                 self.export_events.append(("yield", account.id))
                 yield account
 
         return generate()
 
-    def update_flags(self, account_id, changes, now):
+    def update_flags(self, account_id, changes, now, access=None):
         account = self.accounts.get(account_id)
+        if (
+            account is not None
+            and access is not None
+            and not access.is_admin
+            and account.workspace_id != access.workspace_id
+        ):
+            account = None
         if account is None:
             return None
         bound = changes.get("bound", account.bound)
@@ -213,11 +261,26 @@ class FakeAccountRepository:
             [item.id for item in self.list_accounts()].index(account_id)
         ]
 
-    def delete_account(self, account_id):
-        return self.accounts.pop(account_id, None) is not None
+    def delete_account(self, account_id, access=None):
+        account = self.accounts.get(account_id)
+        if (
+            account is None
+            or access is not None
+            and not access.is_admin
+            and account.workspace_id != access.workspace_id
+        ):
+            return False
+        del self.accounts[account_id]
+        return True
 
-    def delete_accounts(self, account_ids):
-        if any(account_id not in self.accounts for account_id in account_ids):
+    def delete_accounts(self, account_ids, access=None):
+        if any(
+            account_id not in self.accounts
+            or access is not None
+            and not access.is_admin
+            and self.accounts[account_id].workspace_id != access.workspace_id
+            for account_id in account_ids
+        ):
             return False
         for account_id in account_ids:
             del self.accounts[account_id]
@@ -382,7 +445,7 @@ class FakeMailRepository:
         self._guard = Lock()
         self.finalize_errors = []
 
-    def claim_refresh(self, account_id, lease, now, ttl):
+    def claim_refresh(self, account_id, lease, now, ttl, access=None):
         from mail_manager.mail import (
             MailAccountNotFound,
             RefreshBusy,
@@ -392,7 +455,14 @@ class FakeMailRepository:
 
         with self._guard:
             account = self.accounts.get(account_id)
-            if account is None:
+            if (
+                account is None
+                or (
+                    access is not None
+                    and not access.is_admin
+                    and account.workspace_id != access.workspace_id
+                )
+            ):
                 raise MailAccountNotFound
             if not account.token_valid:
                 raise TokenInvalid
@@ -416,12 +486,20 @@ class FakeMailRepository:
                 refresh_token_ciphertext=account.refresh_token_ciphertext,
             )
 
-    def finalize_refresh(self, account_id, lease, ciphertext, now):
+    def finalize_refresh(self, account_id, lease, ciphertext, now, access=None):
         with self._guard:
             if self.finalize_errors:
                 raise self.finalize_errors.pop(0)
             account = self.accounts.get(account_id)
-            if account is None or account.refresh_lease_token != lease:
+            if (
+                account is None
+                or account.refresh_lease_token != lease
+                or (
+                    access is not None
+                    and not access.is_admin
+                    and account.workspace_id != access.workspace_id
+                )
+            ):
                 return False
             self.accounts[account_id] = replace(
                 account,
@@ -434,10 +512,18 @@ class FakeMailRepository:
             self.events.append(("persist", account_id, ciphertext))
             return True
 
-    def invalidate_refresh(self, account_id, lease, now):
+    def invalidate_refresh(self, account_id, lease, now, access=None):
         with self._guard:
             account = self.accounts.get(account_id)
-            if account is None or account.refresh_lease_token != lease:
+            if (
+                account is None
+                or account.refresh_lease_token != lease
+                or (
+                    access is not None
+                    and not access.is_admin
+                    and account.workspace_id != access.workspace_id
+                )
+            ):
                 return False
             self.accounts[account_id] = replace(
                 account,
@@ -448,10 +534,18 @@ class FakeMailRepository:
             self.events.append(("invalid", account_id))
             return True
 
-    def release_refresh(self, account_id, lease):
+    def release_refresh(self, account_id, lease, access=None):
         with self._guard:
             account = self.accounts.get(account_id)
-            if account is None or account.refresh_lease_token != lease:
+            if (
+                account is None
+                or account.refresh_lease_token != lease
+                or (
+                    access is not None
+                    and not access.is_admin
+                    and account.workspace_id != access.workspace_id
+                )
+            ):
                 return False
             self.accounts[account_id] = replace(
                 account,
@@ -461,9 +555,16 @@ class FakeMailRepository:
             self.events.append(("release", account_id))
             return True
 
-    def set_bound(self, account_id, bound, now):
+    def set_bound(self, account_id, bound, now, access=None):
         account = self.accounts.get(account_id)
-        if account is None:
+        if (
+            account is None
+            or (
+                access is not None
+                and not access.is_admin
+                and account.workspace_id != access.workspace_id
+            )
+        ):
             return False
         self.accounts[account_id] = replace(
             account,
@@ -473,12 +574,20 @@ class FakeMailRepository:
         self.events.append(("bound", account_id, bound))
         return True
 
-    def random_unbound_candidates(self, limit):
+    def random_unbound_candidates(self, limit, access=None):
         from mail_manager.models import AccountSummary
 
         self.candidate_limit = limit
         return [
             AccountSummary(id=account.id, email=account.email)
             for account in sorted(self.accounts.values(), key=lambda item: item.id)
-            if not account.bound and account.token_valid
+            if (
+                not account.bound
+                and account.token_valid
+                and (
+                    access is None
+                    or access.is_admin
+                    or account.workspace_id == access.workspace_id
+                )
+            )
         ][:limit]

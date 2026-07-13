@@ -81,6 +81,14 @@ flask --app 'mail_manager:create_app()' run --host 127.0.0.1 --port 5000
 | `CREDENTIALS_ENCRYPTION_KEY` | Fernet 密钥，用于加密邮箱凭据 |
 | `PUBLIC_ORIGIN` | 浏览器访问的唯一 HTTPS origin，不含末尾 `/` |
 
+可选的工作区隔离配置：
+
+| 变量 | 说明 |
+| --- | --- |
+| `WORKSPACE_KEYS_JSON` | JSON 对象，键为工作区 ID、值为该工作区登录密码；例如 `{"team-a":"至少16字符的独立密码"}` |
+
+`ACCESS_PASSWORD` 始终是管理员密钥，可查看和管理所有工作区。普通工作区密钥只能查看、导入、导出、更新、删除、读信和检测本工作区的邮箱。已有数据库记录在升级后保持在 `admin` 工作区；邮箱地址仍全局唯一，不能通过其他工作区重复导入来转移归属。工作区 ID 不能是 `admin`，所有密码必须互不相同且不得与管理员密码相同。
+
 反向代理部署时设置 `TRUST_PROXY=true`，并将 `TRUSTED_PROXY_CIDRS` 严格限制为 Caddy 到达应用时使用的地址。不要把它配置为公网网段。
 
 ## 测试

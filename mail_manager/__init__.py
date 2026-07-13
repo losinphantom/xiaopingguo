@@ -60,6 +60,7 @@ def create_app(
     app.config.from_mapping(
         DATABASE_URL=runtime_settings.DATABASE_URL,
         ACCESS_PASSWORD=runtime_settings.ACCESS_PASSWORD,
+        WORKSPACE_KEYS=runtime_settings.workspace_keys,
         SESSION_SECRET=runtime_settings.SESSION_SECRET,
         SECRET_KEY=runtime_settings.SESSION_SECRET,
         CREDENTIALS_ENCRYPTION_KEY=runtime_settings.CREDENTIALS_ENCRYPTION_KEY,

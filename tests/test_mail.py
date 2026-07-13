@@ -1,5 +1,6 @@
 from datetime import UTC, datetime, timedelta
 from threading import Barrier, Event, Lock
+import json
 import time
 
 import psycopg
@@ -7,6 +8,7 @@ import pytest
 from flask import current_app
 
 from mail_manager import create_app, graph
+from mail_manager.auth import WorkspaceAccess
 from mail_manager.config import Settings
 from mail_manager.mail import (
     MailAccountNotFound,
@@ -77,9 +79,9 @@ def _cipher(*account_ids):
     return cipher
 
 
-def _login_headers(client):
+def _login_headers(client, password=VALID_MAPPING["ACCESS_PASSWORD"]):
     response = client.post(
-        "/api/login", json={"password": VALID_MAPPING["ACCESS_PASSWORD"]}
+        "/api/login", json={"password": password}
     )
     return {
         "Origin": VALID_MAPPING["PUBLIC_ORIGIN"],
@@ -87,7 +89,7 @@ def _login_headers(client):
     }
 
 
-def _app(repository, cipher, graph_client):
+def _app(repository, cipher, graph_client, mapping=VALID_MAPPING):
     return create_app(
         {
             "TESTING": True,
@@ -99,9 +101,122 @@ def _app(repository, cipher, graph_client):
             "MAIL_CLOCK": MutableClock(NOW),
             "GRAPH_CLIENT_FACTORY": graph_client.spawn,
         },
-        settings=Settings.from_mapping(VALID_MAPPING),
+        settings=Settings.from_mapping(mapping),
     )
 
+
+def test_refresh_finalization_keeps_workspace_access():
+    access = WorkspaceAccess("team-a")
+
+    class AccessRecordingRepository(FakeMailRepository):
+        def __init__(self, accounts):
+            super().__init__(accounts)
+            self.accesses = []
+
+        def claim_refresh(self, account_id, lease, now, ttl, received_access=None):
+            self.accesses.append(("claim", received_access))
+            return super().claim_refresh(
+                account_id, lease, now, ttl, received_access
+            )
+
+        def finalize_refresh(
+            self,
+            account_id,
+            lease,
+            ciphertext,
+            now,
+            received_access=None,
+        ):
+            self.accesses.append(("finalize", received_access))
+            return super().finalize_refresh(
+                account_id, lease, ciphertext, now
+            )
+
+    repository = AccessRecordingRepository(
+        [_stored(1, workspace_id="team-a")]
+    )
+    coordinator = TokenCoordinator(
+        repository,
+        FakeGraphClient().spawn,
+        _cipher(1),
+        MutableClock(NOW),
+    )
+
+    coordinator.access_token(1, access)
+
+    assert repository.accesses == [
+        ("claim", access),
+        ("finalize", access),
+    ]
+
+def test_refresh_invalidation_keeps_workspace_access():
+    access = WorkspaceAccess("team-a")
+
+    class AccessRecordingRepository(FakeMailRepository):
+        def __init__(self, accounts):
+            super().__init__(accounts)
+            self.received_access = None
+
+        def invalidate_refresh(
+            self,
+            account_id,
+            lease,
+            now,
+            received_access=None,
+        ):
+            self.received_access = received_access
+            return super().invalidate_refresh(account_id, lease, now)
+
+    repository = AccessRecordingRepository(
+        [_stored(1, workspace_id="team-a")]
+    )
+    graph_client = FakeGraphClient()
+    graph_client.refresh_error = graph.InvalidGrant("invalid")
+    coordinator = TokenCoordinator(
+        repository,
+        graph_client.spawn,
+        _cipher(1),
+        MutableClock(NOW),
+    )
+
+    with pytest.raises(graph.InvalidGrant):
+        coordinator.access_token(1, access)
+
+    assert repository.received_access == access
+
+def test_refresh_release_keeps_workspace_access():
+    access = WorkspaceAccess("team-a")
+
+    class AccessRecordingRepository(FakeMailRepository):
+        def __init__(self, accounts):
+            super().__init__(accounts)
+            self.received_access = None
+
+        def release_refresh(
+            self,
+            account_id,
+            lease,
+            received_access=None,
+        ):
+            self.received_access = received_access
+            return super().release_refresh(account_id, lease)
+
+    repository = AccessRecordingRepository(
+        [_stored(1, workspace_id="team-a")]
+    )
+    graph_client = FakeGraphClient()
+    graph_client.refresh_error = graph.UpstreamUnavailable("unavailable")
+    coordinator = TokenCoordinator(
+        repository,
+        graph_client.spawn,
+        _cipher(1),
+        MutableClock(NOW),
+    )
+
+    with pytest.raises(graph.UpstreamUnavailable):
+        coordinator.access_token(1, access)
+
+    assert repository.received_access == access
 
 def test_refresh_claim_commits_and_closes_before_oauth_then_finalizes_with_new_connection():
     claim_connection = RecordingConnection(
@@ -494,6 +609,103 @@ def test_mail_api_maps_sanitized_upstream_failures(error, status, retry_after):
     assert response.headers.get("Retry-After") == retry_after
 
 
+def test_workspace_cannot_read_mail_for_another_workspace_account():
+    repository = FakeMailRepository(
+        [
+            _stored(1, workspace_id="team-a"),
+            _stored(2, workspace_id="team-b"),
+        ]
+    )
+    graph_client = FakeGraphClient()
+    mapping = {
+        **VALID_MAPPING,
+        "WORKSPACE_KEYS_JSON": json.dumps(
+            {"team-a": "team-a-correct-horse-battery-staple"}
+        ),
+    }
+    client = _app(repository, _cipher(1, 2), graph_client, mapping).test_client()
+    headers = _login_headers(client, "team-a-correct-horse-battery-staple")
+
+    response = client.post(
+        "/api/accounts/2/mail",
+        json={"folder": "inbox", "limit": 10},
+        headers=headers,
+    )
+
+    assert response.status_code == 404
+    assert repository.events == []
+
+def test_workspace_cannot_verify_code_for_another_workspace_account():
+    repository = FakeMailRepository([_stored(2, workspace_id="team-b")])
+    graph_client = FakeGraphClient()
+    mapping = {
+        **VALID_MAPPING,
+        "WORKSPACE_KEYS_JSON": json.dumps(
+            {"team-a": "team-a-correct-horse-battery-staple"}
+        ),
+    }
+    client = _app(repository, _cipher(2), graph_client, mapping).test_client()
+    headers = _login_headers(client, "team-a-correct-horse-battery-staple")
+
+    response = client.post(
+        "/api/accounts/2/verify-code",
+        json={"maxResults": 10},
+        headers=headers,
+    )
+
+    assert response.status_code == 404
+    assert repository.events == []
+
+def test_workspace_cannot_check_binding_for_another_workspace_account():
+    repository = FakeMailRepository([_stored(2, workspace_id="team-b")])
+    mapping = {
+        **VALID_MAPPING,
+        "WORKSPACE_KEYS_JSON": json.dumps(
+            {"team-a": "team-a-correct-horse-battery-staple"}
+        ),
+    }
+    client = _app(repository, _cipher(2), FakeGraphClient(), mapping).test_client()
+    headers = _login_headers(client, "team-a-correct-horse-battery-staple")
+
+    response = client.post(
+        "/api/accounts/check-bound",
+        json={"ids": [2]},
+        headers=headers,
+    )
+
+    assert response.status_code == 404
+    assert repository.events == []
+    assert repository.accounts[2].bound is False
+
+def test_workspace_random_account_ignores_other_workspaces():
+    repository = FakeMailRepository([_stored(1, workspace_id="team-b")])
+    graph_client = FakeGraphClient(
+        [
+            {
+                "id": "m",
+                "subject": "Welcome",
+                "from": {"emailAddress": {"address": "hello@openai.com"}},
+                "receivedDateTime": "2026-07-13T07:00:00Z",
+                "bodyPreview": "",
+                "body": {"contentType": "html", "content": ""},
+            }
+        ]
+    )
+    mapping = {
+        **VALID_MAPPING,
+        "WORKSPACE_KEYS_JSON": json.dumps(
+            {"team-a": "team-a-correct-horse-battery-staple"}
+        ),
+    }
+    client = _app(repository, _cipher(1), graph_client, mapping).test_client()
+    headers = _login_headers(client, "team-a-correct-horse-battery-staple")
+
+    response = client.post("/api/accounts/random-unbound", json={}, headers=headers)
+
+    assert response.status_code == 404
+    assert repository.events == []
+    assert repository.accounts[1].bound is False
+
 def test_mail_api_accepts_ids_only_and_validates_all_payload_bounds():
     repository = FakeMailRepository([_stored()])
     client = _app(repository, _cipher(1), FakeGraphClient()).test_client()
@@ -559,9 +771,9 @@ def test_mail_api_endpoints_return_public_shapes_and_preserve_batch_order():
 
 def test_batch_workers_receive_independent_flask_contexts():
     class ContextCheckingRepository(FakeMailRepository):
-        def claim_refresh(self, account_id, lease, now, ttl):
+        def claim_refresh(self, account_id, lease, now, ttl, access=None):
             assert current_app.name == "mail_manager"
-            return super().claim_refresh(account_id, lease, now, ttl)
+            return super().claim_refresh(account_id, lease, now, ttl, access)
 
     repository = ContextCheckingRepository([_stored(1), _stored(2)])
     client = _app(repository, _cipher(1, 2), FakeGraphClient()).test_client()

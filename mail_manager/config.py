@@ -1,3 +1,4 @@
+import json
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -37,6 +38,7 @@ class Settings:
     TRUSTED_PROXY_CIDRS: tuple[IPv4Network | IPv6Network, ...] = (
         _DEFAULT_TRUSTED_PROXY_CIDRS
     )
+    workspace_keys: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         for name in _REQUIRED_SETTINGS:
@@ -50,6 +52,12 @@ class Settings:
             raise ValueError("ACCESS_PASSWORD must be at least 16 characters")
         if len(self.SESSION_SECRET) < 32:
             raise ValueError("SESSION_SECRET must be at least 32 characters")
+
+        if any(
+            workspace_password == self.ACCESS_PASSWORD
+            for _, workspace_password in self.workspace_keys
+        ):
+            raise ValueError("workspace passwords must differ from ACCESS_PASSWORD")
 
         try:
             Fernet(self.CREDENTIALS_ENCRYPTION_KEY.encode("ascii"))
@@ -89,6 +97,7 @@ class Settings:
             mail_limit=_read_positive_int(mapping, "mail_limit", "MAIL_LIMIT", 100),
             trust_proxy=_read_bool(mapping, "trust_proxy", "TRUST_PROXY", False),
             TRUSTED_PROXY_CIDRS=_read_trusted_proxy_cidrs(mapping),
+            workspace_keys=_read_workspace_keys(mapping),
         )
 
     @classmethod
@@ -217,3 +226,35 @@ def _read_trusted_proxy_cidrs(
     except ValueError:
         raise ValueError("TRUSTED_PROXY_CIDRS must contain valid IP networks") from None
     return tuple(networks)
+
+
+def _read_workspace_keys(mapping: Mapping[str, object]) -> tuple[tuple[str, str], ...]:
+    value = _mapping_value(mapping, "workspace_keys", "WORKSPACE_KEYS_JSON", "{}")
+    if value in (None, ""):
+        return ()
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            raise ValueError("WORKSPACE_KEYS_JSON must be a JSON object") from None
+    if not isinstance(value, Mapping):
+        raise ValueError("WORKSPACE_KEYS_JSON must be a JSON object")
+
+    entries = []
+    passwords = set()
+    for workspace_id, password in value.items():
+        if (
+            not isinstance(workspace_id, str)
+            or not workspace_id
+            or workspace_id != workspace_id.strip()
+            or workspace_id == "admin"
+            or len(workspace_id) > 64
+        ):
+            raise ValueError("workspace ids must be non-empty names other than admin")
+        if not isinstance(password, str) or len(password) < 16:
+            raise ValueError("workspace passwords must be at least 16 characters")
+        if password in passwords:
+            raise ValueError("workspace passwords must be unique")
+        passwords.add(password)
+        entries.append((workspace_id, password))
+    return tuple(entries)

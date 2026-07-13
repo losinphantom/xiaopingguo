@@ -82,6 +82,9 @@ def test_schema_defines_idempotent_database_lifecycle():
     assert "id bigserial primary key" in normalized
     assert "email text not null" in normalized
     assert "email_normalized text not null unique" in normalized
+    assert "workspace_id text not null default 'admin'" in normalized
+    assert "add column if not exists workspace_id text not null default 'admin'" in normalized
+    assert "accounts_workspace_id_idx" in normalized
     assert "password_ciphertext text not null" in normalized
     assert "client_id text not null" in normalized
     assert "refresh_token_ciphertext text not null" in normalized
@@ -92,6 +95,7 @@ def test_schema_defines_idempotent_database_lifecycle():
     assert "session_hash text primary key" in normalized
     assert "csrf_hash char(64) not null" in normalized
     assert "expires_at timestamp with time zone not null" in normalized
+    assert "is_admin boolean not null default true" in normalized
     assert "client_key text primary key" in normalized
     assert "failure_count integer not null default 0" in normalized
     assert "check (failure_count >= 0)" in normalized

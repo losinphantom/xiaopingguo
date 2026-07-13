@@ -21,6 +21,7 @@ from flask import (
 )
 
 from mail_manager import db
+from mail_manager.auth import ADMIN_ACCESS, WorkspaceAccess, current_workspace
 from mail_manager.crypto import CredentialCipher
 from mail_manager.graph import (
     GraphClient,
@@ -106,22 +107,51 @@ class NoUnboundAccount(MailError, LookupError):
 
 class MailRepository(Protocol):
     def claim_refresh(
-        self, account_id: int, lease: str, now: datetime, ttl: timedelta
+        self,
+        account_id: int,
+        lease: str,
+        now: datetime,
+        ttl: timedelta,
+        access: WorkspaceAccess = ADMIN_ACCESS,
     ) -> RefreshClaim: ...
 
     def finalize_refresh(
-        self, account_id: int, lease: str, ciphertext: str, now: datetime
+        self,
+        account_id: int,
+        lease: str,
+        ciphertext: str,
+        now: datetime,
+        access: WorkspaceAccess = ADMIN_ACCESS,
     ) -> bool: ...
 
     def invalidate_refresh(
-        self, account_id: int, lease: str, now: datetime
+        self,
+        account_id: int,
+        lease: str,
+        now: datetime,
+        access: WorkspaceAccess = ADMIN_ACCESS,
     ) -> bool: ...
 
-    def release_refresh(self, account_id: int, lease: str) -> bool: ...
+    def release_refresh(
+        self,
+        account_id: int,
+        lease: str,
+        access: WorkspaceAccess = ADMIN_ACCESS,
+    ) -> bool: ...
 
-    def set_bound(self, account_id: int, bound: bool, now: datetime) -> bool: ...
+    def set_bound(
+        self,
+        account_id: int,
+        bound: bool,
+        now: datetime,
+        access: WorkspaceAccess = ADMIN_ACCESS,
+    ) -> bool: ...
 
-    def random_unbound_candidates(self, limit: int) -> list[AccountSummary]: ...
+    def random_unbound_candidates(
+        self,
+        limit: int,
+        access: WorkspaceAccess = ADMIN_ACCESS,
+    ) -> list[AccountSummary]: ...
 
 
 class PostgresMailRepository:
@@ -156,6 +186,7 @@ class PostgresMailRepository:
         lease: str,
         now: datetime,
         ttl: timedelta = REFRESH_LEASE_TTL,
+        access: WorkspaceAccess = ADMIN_ACCESS,
     ) -> RefreshClaim:
         _validate_account_id(account_id)
         if not isinstance(lease, str) or not lease:
@@ -164,8 +195,12 @@ class PostgresMailRepository:
         expires_at = now + ttl
         try:
             with self._transaction() as connection:
+                workspace_filter = "" if access.is_admin else "AND workspace_id = %s"
+                claim_parameters = [lease, expires_at, account_id, now]
+                if not access.is_admin:
+                    claim_parameters.append(access.workspace_id)
                 row = connection.execute(
-                    """
+                    f"""
                     UPDATE accounts
                     SET refresh_lease_token = %s,
                         refresh_lease_expires_at = %s
@@ -175,21 +210,26 @@ class PostgresMailRepository:
                           refresh_lease_token IS NULL
                           OR refresh_lease_expires_at <= %s
                       )
+                      {workspace_filter}
                     RETURNING client_id, refresh_token_ciphertext
                     """,
-                    (lease, expires_at, account_id, now),
+                    tuple(claim_parameters),
                 ).fetchone()
                 if row is not None:
                     return RefreshClaim(
                         client_id=row[0], refresh_token_ciphertext=row[1]
                     )
+                state_parameters = [account_id]
+                if not access.is_admin:
+                    state_parameters.append(access.workspace_id)
                 state = connection.execute(
-                    """
+                    f"""
                     SELECT token_valid, refresh_lease_expires_at
                     FROM accounts
                     WHERE id = %s
+                    {workspace_filter}
                     """,
-                    (account_id,),
+                    tuple(state_parameters),
                 ).fetchone()
         except psycopg.Error:
             raise RefreshPersistenceError("refresh claim failed") from None
@@ -211,13 +251,18 @@ class PostgresMailRepository:
         lease: str,
         ciphertext: str,
         now: datetime,
+        access: WorkspaceAccess = ADMIN_ACCESS,
     ) -> bool:
         _validate_account_id(account_id)
         now = _as_utc(now)
         try:
             with self._transaction() as connection:
+                workspace_filter = "" if access.is_admin else "AND workspace_id = %s"
+                parameters = [ciphertext, now, now, account_id, lease]
+                if not access.is_admin:
+                    parameters.append(access.workspace_id)
                 row = connection.execute(
-                    """
+                    f"""
                     UPDATE accounts
                     SET refresh_token_ciphertext = %s,
                         token_valid = TRUE,
@@ -226,85 +271,125 @@ class PostgresMailRepository:
                         refresh_lease_token = NULL,
                         refresh_lease_expires_at = NULL
                     WHERE id = %s AND refresh_lease_token = %s
+                    {workspace_filter}
                     RETURNING id
                     """,
-                    (ciphertext, now, now, account_id, lease),
+                    tuple(parameters),
                 ).fetchone()
         except psycopg.Error:
             raise RefreshPersistenceError("refresh finalization failed") from None
         return row is not None
 
     def invalidate_refresh(
-        self, account_id: int, lease: str, now: datetime
+        self,
+        account_id: int,
+        lease: str,
+        now: datetime,
+        access: WorkspaceAccess = ADMIN_ACCESS,
     ) -> bool:
         _validate_account_id(account_id)
         now = _as_utc(now)
         try:
             with self._transaction() as connection:
+                workspace_filter = "" if access.is_admin else "AND workspace_id = %s"
+                parameters = [now, account_id, lease]
+                if not access.is_admin:
+                    parameters.append(access.workspace_id)
                 row = connection.execute(
-                    """
+                    f"""
                     UPDATE accounts
                     SET token_valid = FALSE,
                         updated_at = %s,
                         refresh_lease_token = NULL,
                         refresh_lease_expires_at = NULL
                     WHERE id = %s AND refresh_lease_token = %s
+                    {workspace_filter}
                     RETURNING id
                     """,
-                    (now, account_id, lease),
+                    tuple(parameters),
                 ).fetchone()
         except psycopg.Error:
             raise RefreshPersistenceError("refresh invalidation failed") from None
         return row is not None
 
-    def release_refresh(self, account_id: int, lease: str) -> bool:
+    def release_refresh(
+        self,
+        account_id: int,
+        lease: str,
+        access: WorkspaceAccess = ADMIN_ACCESS,
+    ) -> bool:
         _validate_account_id(account_id)
         try:
             with self._transaction() as connection:
+                workspace_filter = "" if access.is_admin else "AND workspace_id = %s"
+                parameters = [account_id, lease]
+                if not access.is_admin:
+                    parameters.append(access.workspace_id)
                 row = connection.execute(
-                    """
+                    f"""
                     UPDATE accounts
                     SET refresh_lease_token = NULL,
                         refresh_lease_expires_at = NULL
                     WHERE id = %s AND refresh_lease_token = %s
+                    {workspace_filter}
                     RETURNING id
                     """,
-                    (account_id, lease),
+                    tuple(parameters),
                 ).fetchone()
         except psycopg.Error:
             raise RefreshPersistenceError("refresh lease release failed") from None
         return row is not None
 
-    def set_bound(self, account_id: int, bound: bool, now: datetime) -> bool:
+    def set_bound(
+        self,
+        account_id: int,
+        bound: bool,
+        now: datetime,
+        access: WorkspaceAccess = ADMIN_ACCESS,
+    ) -> bool:
         _validate_account_id(account_id)
         now = _as_utc(now)
         with self._transaction() as connection:
+            workspace_filter = "" if access.is_admin else "AND workspace_id = %s"
+            parameters = [bound, now if bound else None, now, account_id]
+            if not access.is_admin:
+                parameters.append(access.workspace_id)
             row = connection.execute(
-                """
+                f"""
                 UPDATE accounts
                 SET bound = %s,
                     bound_at = %s,
                     updated_at = %s
                 WHERE id = %s
+                {workspace_filter}
                 RETURNING id
                 """,
-                (bound, now if bound else None, now, account_id),
+                tuple(parameters),
             ).fetchone()
         return row is not None
 
-    def random_unbound_candidates(self, limit: int) -> list[AccountSummary]:
+    def random_unbound_candidates(
+        self,
+        limit: int,
+        access: WorkspaceAccess = ADMIN_ACCESS,
+    ) -> list[AccountSummary]:
         if type(limit) is not int or not 1 <= limit <= RANDOM_CANDIDATE_LIMIT:
             raise ValueError("limit must be from 1 to 5")
         with self._transaction() as connection:
+            workspace_filter = "" if access.is_admin else "AND workspace_id = %s"
+            parameters = [limit]
+            if not access.is_admin:
+                parameters.insert(0, access.workspace_id)
             rows = connection.execute(
-                """
+                f"""
                 SELECT id, email
                 FROM accounts
                 WHERE bound = FALSE AND token_valid = TRUE
+                {workspace_filter}
                 ORDER BY id
                 LIMIT %s
                 """,
-                (limit,),
+                tuple(parameters),
             ).fetchall()
         return [AccountSummary(id=row[0], email=row[1]) for row in rows]
 
@@ -327,12 +412,16 @@ class TokenCoordinator:
         self._sleep = sleep
         self._lease_factory = lease_factory
 
-    def access_token(self, account_id: int) -> str:
+    def access_token(self, account_id: int, access: WorkspaceAccess = ADMIN_ACCESS) -> str:
         _validate_account_id(account_id)
         lease = self._lease_factory()
         try:
             claim = self._repository.claim_refresh(
-                account_id, lease, _as_utc(self._clock()), REFRESH_LEASE_TTL
+                account_id,
+                lease,
+                _as_utc(self._clock()),
+                REFRESH_LEASE_TTL,
+                access,
             )
         except RefreshPersistenceError:
             raise UpstreamUnavailable("refresh storage is unavailable") from None
@@ -347,13 +436,16 @@ class TokenCoordinator:
         except InvalidGrant:
             try:
                 self._repository.invalidate_refresh(
-                    account_id, lease, _as_utc(self._clock())
+                    account_id,
+                    lease,
+                    _as_utc(self._clock()),
+                    access,
                 )
             except RefreshPersistenceError:
                 pass
             raise
         except BaseException:
-            self._release_best_effort(account_id, lease)
+            self._release_best_effort(account_id, lease, access)
             raise
 
         for attempt in range(FINALIZE_ATTEMPTS):
@@ -363,6 +455,7 @@ class TokenCoordinator:
                     lease,
                     new_ciphertext,
                     _as_utc(self._clock()),
+                    access,
                 )
             except RefreshPersistenceError:
                 if attempt == FINALIZE_ATTEMPTS - 1:
@@ -376,9 +469,14 @@ class TokenCoordinator:
             return access_token
         raise RuntimeError("unreachable refresh finalization state")
 
-    def _release_best_effort(self, account_id: int, lease: str) -> None:
+    def _release_best_effort(
+        self,
+        account_id: int,
+        lease: str,
+        access: WorkspaceAccess,
+    ) -> None:
         try:
-            self._repository.release_refresh(account_id, lease)
+            self._repository.release_refresh(account_id, lease, access)
         except BaseException:
             pass
 
@@ -401,18 +499,28 @@ class MailService:
         self._monotonic = monotonic
         self._randomizer = randomizer or secrets.SystemRandom()
 
-    def list_mail(self, account_id: int, folder: str, limit: int):
+    def list_mail(
+        self,
+        account_id: int,
+        folder: str,
+        limit: int,
+        access: WorkspaceAccess = ADMIN_ACCESS,
+    ):
         _validate_account_id(account_id)
         if folder not in _FOLDERS:
             raise InvalidMailPayload
         _validate_result_limit(limit)
-        access_token = self._coordinator.access_token(account_id)
+        access_token = self._coordinator.access_token(account_id, access)
         graph = self._graph_client_factory()
         raw_messages = graph.list_messages(access_token, folder, limit)
         return [_serialize_message(_normalize_message(item)) for item in raw_messages]
 
     def verify_code(
-        self, account_id: int, keyword: str | None, max_results: int
+        self,
+        account_id: int,
+        keyword: str | None,
+        max_results: int,
+        access: WorkspaceAccess = ADMIN_ACCESS,
     ) -> str:
         _validate_account_id(account_id)
         if keyword is not None and (
@@ -420,7 +528,7 @@ class MailService:
         ):
             raise InvalidMailPayload
         _validate_result_limit(max_results)
-        messages = self.list_mail(account_id, "inbox", max_results)
+        messages = self.list_mail(account_id, "inbox", max_results, access)
         keyword_folded = keyword.casefold() if keyword else None
         for message in messages:
             searchable = "\n".join(
@@ -436,22 +544,34 @@ class MailService:
         raise VerificationCodeNotFound
 
     def check_bound(
-        self, account_id: int, message_limit: int = BOUND_MESSAGE_LIMIT
+        self,
+        account_id: int,
+        message_limit: int = BOUND_MESSAGE_LIMIT,
+        access: WorkspaceAccess = ADMIN_ACCESS,
     ) -> bool:
         _validate_account_id(account_id)
         _validate_result_limit(message_limit)
-        messages = self.list_mail(account_id, "inbox", message_limit)
+        messages = self.list_mail(account_id, "inbox", message_limit, access)
         bound = any(_is_openai_sender(message["sender"]) for message in messages)
-        if not self._repository.set_bound(account_id, bound, _as_utc(self._clock())):
+        if not self._repository.set_bound(
+            account_id, bound, _as_utc(self._clock()), access
+        ):
             raise MailAccountNotFound
         return bound
 
-    def check_bound_batch(self, account_ids: Sequence[int]):
+    def check_bound_batch(
+        self,
+        account_ids: Sequence[int],
+        access: WorkspaceAccess = ADMIN_ACCESS,
+    ):
         ids = _validate_ids(account_ids)
         workers = min(4, len(ids))
 
         def check(account_id):
-            return {"id": account_id, "bound": self.check_bound(account_id)}
+            return {
+                "id": account_id,
+                "bound": self.check_bound(account_id, access=access),
+            }
 
         operations = []
         for account_id in ids:
@@ -465,17 +585,19 @@ class MailService:
         with ThreadPoolExecutor(max_workers=workers) as executor:
             return list(executor.map(lambda operation: operation(), operations))
 
-    def random_unbound(self):
+    def random_unbound(self, access: WorkspaceAccess = ADMIN_ACCESS):
         deadline = self._monotonic() + RANDOM_DEADLINE_SECONDS
         candidates = self._repository.random_unbound_candidates(
-            RANDOM_CANDIDATE_LIMIT
+            RANDOM_CANDIDATE_LIMIT, access
         )
         self._randomizer.shuffle(candidates)
         for candidate in candidates:
             if self._monotonic() >= deadline:
                 raise UpstreamUnavailable("random account check timed out")
             try:
-                if self.check_bound(candidate.id, RANDOM_BOUND_MESSAGE_LIMIT):
+                if self.check_bound(
+                    candidate.id, RANDOM_BOUND_MESSAGE_LIMIT, access
+                ):
                     return {"id": candidate.id, "email": candidate.email}
             except (InvalidGrant, TokenInvalid, RefreshBusy, MailAccountNotFound):
                 continue
@@ -654,7 +776,10 @@ def list_mail(account_id: int):
         return _invalid_response()
     try:
         messages = _service().list_mail(
-            account_id, payload["folder"], payload["limit"]
+            account_id,
+            payload["folder"],
+            payload["limit"],
+            current_workspace(),
         )
     except InvalidMailPayload:
         return _invalid_response()
@@ -674,7 +799,10 @@ def verify_code(account_id: int):
         return _invalid_response()
     try:
         code = _service().verify_code(
-            account_id, payload.get("keyword"), payload["maxResults"]
+            account_id,
+            payload.get("keyword"),
+            payload["maxResults"],
+            current_workspace(),
         )
     except InvalidMailPayload:
         return _invalid_response()
@@ -689,7 +817,9 @@ def check_bound():
     if not isinstance(payload, dict) or set(payload) != {"ids"}:
         return _invalid_response()
     try:
-        results = _service().check_bound_batch(payload["ids"])
+        results = _service().check_bound_batch(
+            payload["ids"], current_workspace()
+        )
     except InvalidMailPayload:
         return _invalid_response()
     except _EXPECTED_ERRORS as error:
@@ -705,7 +835,7 @@ def random_unbound():
     ):
         return _invalid_response()
     try:
-        account = _service().random_unbound()
+        account = _service().random_unbound(current_workspace())
     except _EXPECTED_ERRORS as error:
         return _error_response(error)
     return jsonify(account)

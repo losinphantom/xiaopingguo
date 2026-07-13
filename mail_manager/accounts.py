@@ -16,6 +16,7 @@ from flask import (
 )
 
 from mail_manager import db
+from mail_manager.auth import ADMIN_ACCESS, WorkspaceAccess, current_workspace
 from mail_manager.crypto import CredentialCipher
 from mail_manager.models import (
     AccountMetadata,
@@ -41,23 +42,36 @@ class AccountNotFound(LookupError):
     pass
 
 
+class AccountWorkspaceConflict(ValueError):
+    pass
+
+
 class ExportLimitError(ValueError):
     pass
 
 
 class AccountRepository(Protocol):
-    def list_accounts(self) -> list[AccountMetadata]: ...
+    def list_accounts(self, access: WorkspaceAccess) -> list[AccountMetadata]: ...
 
     def upsert_accounts(self, accounts: Sequence[EncryptedAccount]) -> int: ...
 
-    def get_credentials(self, account_id: int) -> EncryptedCredentials | None: ...
+    def get_credentials(
+        self, account_id: int, access: WorkspaceAccess
+    ) -> EncryptedCredentials | None: ...
 
     def iter_encrypted_credentials(
-        self, limit: int, batch_size: int = EXPORT_BATCH_SIZE
+        self,
+        limit: int,
+        batch_size: int,
+        access: WorkspaceAccess,
     ) -> Iterator[EncryptedCredentials]: ...
 
     def update_flags(
-        self, account_id: int, changes: Mapping[str, bool], now: datetime
+        self,
+        account_id: int,
+        changes: Mapping[str, bool],
+        now: datetime,
+        access: WorkspaceAccess = ADMIN_ACCESS,
     ) -> AccountMetadata | None: ...
 
     def delete_account(self, account_id: int) -> bool: ...
@@ -107,31 +121,45 @@ class PostgresAccountRepository:
             return db.connect_database(current_app.config["DATABASE_URL"])
         return source() if callable(source) else source
 
-    def list_accounts(self) -> list[AccountMetadata]:
+    def list_accounts(
+        self, access: WorkspaceAccess = ADMIN_ACCESS
+    ) -> list[AccountMetadata]:
         with db.transaction(self._connection()) as connection:
-            rows = connection.execute(
-                """
-                SELECT id, email, last_refresh_time, bound, bound_at, token_valid
-                FROM accounts
-                ORDER BY id
-                """
-            ).fetchall()
+            if access.is_admin:
+                rows = connection.execute(
+                    """
+                    SELECT id, email, last_refresh_time, bound, bound_at, token_valid
+                    FROM accounts
+                    ORDER BY id
+                    """
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    """
+                    SELECT id, email, last_refresh_time, bound, bound_at, token_valid
+                    FROM accounts
+                    WHERE workspace_id = %s
+                    ORDER BY id
+                    """,
+                    (access.workspace_id,),
+                ).fetchall()
         return [_metadata_from_row(row) for row in rows]
 
     def upsert_accounts(self, accounts: Sequence[EncryptedAccount]) -> int:
         pending = list(accounts)
         with db.transaction(self._connection()) as connection:
             for account in pending:
-                connection.execute(
+                result = connection.execute(
                     """
                     INSERT INTO accounts (
                         email,
                         email_normalized,
                         password_ciphertext,
                         client_id,
-                        refresh_token_ciphertext
+                        refresh_token_ciphertext,
+                        workspace_id
                     )
-                    VALUES (%s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s)
                     ON CONFLICT (email_normalized) DO UPDATE SET
                         email = EXCLUDED.email,
                         password_ciphertext = EXCLUDED.password_ciphertext,
@@ -142,6 +170,8 @@ class PostgresAccountRepository:
                         refresh_lease_token = NULL,
                         refresh_lease_expires_at = NULL,
                         updated_at = CURRENT_TIMESTAMP
+                    WHERE accounts.workspace_id = EXCLUDED.workspace_id
+                    RETURNING id
                     """,
                     (
                         account.email,
@@ -149,25 +179,46 @@ class PostgresAccountRepository:
                         account.password_ciphertext,
                         account.client_id,
                         account.refresh_token_ciphertext,
+                        getattr(account, "workspace_id", "admin"),
                     ),
                 )
+                if result.fetchone() is None:
+                    raise AccountWorkspaceConflict
         return len(pending)
 
-    def get_credentials(self, account_id: int) -> EncryptedCredentials | None:
+    def get_credentials(
+        self,
+        account_id: int,
+        access: WorkspaceAccess = ADMIN_ACCESS,
+    ) -> EncryptedCredentials | None:
         with db.transaction(self._connection()) as connection:
-            row = connection.execute(
-                """
-                SELECT email, password_ciphertext, client_id,
-                       refresh_token_ciphertext
-                FROM accounts
-                WHERE id = %s
-                """,
-                (account_id,),
-            ).fetchone()
+            if access.is_admin:
+                row = connection.execute(
+                    """
+                    SELECT email, password_ciphertext, client_id,
+                           refresh_token_ciphertext
+                    FROM accounts
+                    WHERE id = %s
+                    """,
+                    (account_id,),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    """
+                    SELECT email, password_ciphertext, client_id,
+                           refresh_token_ciphertext
+                    FROM accounts
+                    WHERE id = %s AND workspace_id = %s
+                    """,
+                    (account_id, access.workspace_id),
+                ).fetchone()
         return None if row is None else EncryptedCredentials(*row)
 
     def iter_encrypted_credentials(
-        self, limit: int, batch_size: int = EXPORT_BATCH_SIZE
+        self,
+        limit: int,
+        batch_size: int = EXPORT_BATCH_SIZE,
+        access: WorkspaceAccess = ADMIN_ACCESS,
     ) -> Iterator[EncryptedCredentials]:
         stack = ExitStack()
         try:
@@ -175,17 +226,31 @@ class PostgresAccountRepository:
             stack.callback(connection.close)
             connection = stack.enter_context(db.transaction(connection))
             cursor = stack.enter_context(connection.cursor(name="account_export"))
-            cursor.execute(
-                """
-                SELECT email, password_ciphertext, client_id,
-                       refresh_token_ciphertext,
-                       COUNT(*) OVER() AS total_count
-                FROM accounts
-                ORDER BY id
-                LIMIT %s
-                """,
-                (limit + 1,),
-            )
+            if access.is_admin:
+                cursor.execute(
+                    """
+                    SELECT email, password_ciphertext, client_id,
+                           refresh_token_ciphertext,
+                           COUNT(*) OVER() AS total_count
+                    FROM accounts
+                    ORDER BY id
+                    LIMIT %s
+                    """,
+                    (limit + 1,),
+                )
+            else:
+                cursor.execute(
+                    """
+                    SELECT email, password_ciphertext, client_id,
+                           refresh_token_ciphertext,
+                           COUNT(*) OVER() AS total_count
+                    FROM accounts
+                    WHERE workspace_id = %s
+                    ORDER BY id
+                    LIMIT %s
+                    """,
+                    (access.workspace_id, limit + 1),
+                )
             first = cursor.fetchone()
             if first is not None and first[4] > limit:
                 raise ExportLimitError
@@ -217,7 +282,11 @@ class PostgresAccountRepository:
         return records
 
     def update_flags(
-        self, account_id: int, changes: Mapping[str, bool], now: datetime
+        self,
+        account_id: int,
+        changes: Mapping[str, bool],
+        now: datetime,
+        access: WorkspaceAccess = ADMIN_ACCESS,
     ) -> AccountMetadata | None:
         unknown = set(changes) - _UPDATE_FIELDS
         if unknown:
@@ -236,32 +305,64 @@ class PostgresAccountRepository:
             parameters.append(changes["token_valid"])
         assignments.append("updated_at = CURRENT_TIMESTAMP")
         parameters.append(account_id)
+        workspace_filter = ""
+        if not access.is_admin:
+            workspace_filter = " AND workspace_id = %s"
+            parameters.append(access.workspace_id)
 
         statement = f"""
             UPDATE accounts
             SET {", ".join(assignments)}
-            WHERE id = %s
+            WHERE id = %s{workspace_filter}
             RETURNING id, email, last_refresh_time, bound, bound_at, token_valid
         """
         with db.transaction(self._connection()) as connection:
             row = connection.execute(statement, tuple(parameters)).fetchone()
         return None if row is None else _metadata_from_row(row)
 
-    def delete_account(self, account_id: int) -> bool:
+    def delete_account(
+        self,
+        account_id: int,
+        access: WorkspaceAccess = ADMIN_ACCESS,
+    ) -> bool:
         with db.transaction(self._connection()) as connection:
-            row = connection.execute(
-                "DELETE FROM accounts WHERE id = %s RETURNING id",
-                (account_id,),
-            ).fetchone()
+            if access.is_admin:
+                row = connection.execute(
+                    "DELETE FROM accounts WHERE id = %s RETURNING id",
+                    (account_id,),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    """
+                    DELETE FROM accounts
+                    WHERE id = %s AND workspace_id = %s
+                    RETURNING id
+                    """,
+                    (account_id, access.workspace_id),
+                ).fetchone()
         return row is not None
 
-    def delete_accounts(self, account_ids: Sequence[int]) -> bool:
+    def delete_accounts(
+        self,
+        account_ids: Sequence[int],
+        access: WorkspaceAccess = ADMIN_ACCESS,
+    ) -> bool:
         pending = list(account_ids)
         with db.transaction(self._connection()) as connection:
-            rows = connection.execute(
-                "DELETE FROM accounts WHERE id = ANY(%s) RETURNING id",
-                (pending,),
-            ).fetchall()
+            if access.is_admin:
+                rows = connection.execute(
+                    "DELETE FROM accounts WHERE id = ANY(%s) RETURNING id",
+                    (pending,),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    """
+                    DELETE FROM accounts
+                    WHERE id = ANY(%s) AND workspace_id = %s
+                    RETURNING id
+                    """,
+                    (pending, access.workspace_id),
+                ).fetchall()
             if {row[0] for row in rows} != set(pending):
                 raise AccountNotFound
         return True
@@ -278,10 +379,17 @@ class AccountsService:
         self._cipher = cipher
         self._clock = clock
 
-    def list_accounts(self) -> list[AccountMetadata]:
-        return self._repository.list_accounts()
+    def list_accounts(
+        self, access: WorkspaceAccess = ADMIN_ACCESS
+    ) -> list[AccountMetadata]:
+        return self._repository.list_accounts(access)
 
-    def import_accounts(self, payload: object, limit: int) -> int:
+    def import_accounts(
+        self,
+        payload: object,
+        limit: int,
+        access: WorkspaceAccess = ADMIN_ACCESS,
+    ) -> int:
         accounts = _validate_import_payload(payload, limit)
         encrypted = [
             EncryptedAccount(
@@ -290,24 +398,39 @@ class AccountsService:
                 password_ciphertext=self._cipher.encrypt(account["password"]),
                 client_id=account["clientId"],
                 refresh_token_ciphertext=self._cipher.encrypt(account["refreshToken"]),
+                workspace_id=access.workspace_id,
             )
             for account in accounts
         ]
         return self._repository.upsert_accounts(encrypted)
 
-    def reveal(self, account_id: int) -> RevealedCredentials:
-        credentials = self._repository.get_credentials(account_id)
+    def reveal(
+        self,
+        account_id: int,
+        access: WorkspaceAccess = ADMIN_ACCESS,
+    ) -> RevealedCredentials:
+        credentials = self._repository.get_credentials(account_id, access)
         if credentials is None:
             raise AccountNotFound
         return self._decrypt(credentials)
 
     def export(
-        self, limit: int, batch_size: int = EXPORT_BATCH_SIZE
+        self,
+        limit: int,
+        access: WorkspaceAccess = ADMIN_ACCESS,
+        batch_size: int = EXPORT_BATCH_SIZE,
     ) -> Iterator[RevealedCredentials]:
-        encrypted = self._repository.iter_encrypted_credentials(limit, batch_size)
+        encrypted = self._repository.iter_encrypted_credentials(
+            limit, batch_size, access
+        )
         return _DecryptingCredentialIterator(encrypted, self._decrypt)
 
-    def update_bound(self, account_id: int, payload: object) -> AccountMetadata:
+    def update_bound(
+        self,
+        account_id: int,
+        payload: object,
+        access: WorkspaceAccess = ADMIN_ACCESS,
+    ) -> AccountMetadata:
         if (
             not isinstance(payload, dict)
             or set(payload) != {"bound"}
@@ -315,20 +438,31 @@ class AccountsService:
         ):
             raise InvalidAccountPayload
         updated = self._repository.update_flags(
-            account_id, {"bound": payload["bound"]}, _as_utc(self._clock())
+            account_id,
+            {"bound": payload["bound"]},
+            _as_utc(self._clock()),
+            access,
         )
         if updated is None:
             raise AccountNotFound
         return updated
 
-    def delete(self, account_id: int) -> None:
-        if not self._repository.delete_account(account_id):
+    def delete(
+        self,
+        account_id: int,
+        access: WorkspaceAccess = ADMIN_ACCESS,
+    ) -> None:
+        if not self._repository.delete_account(account_id, access):
             raise AccountNotFound
 
-    def delete_batch(self, payload: object) -> int:
+    def delete_batch(
+        self,
+        payload: object,
+        access: WorkspaceAccess = ADMIN_ACCESS,
+    ) -> int:
         ids = _validate_delete_payload(payload)
         try:
-            deleted = self._repository.delete_accounts(ids)
+            deleted = self._repository.delete_accounts(ids, access)
         except AccountNotFound:
             raise
         if not deleted:
@@ -439,7 +573,7 @@ def _not_found_response():
 @blueprint.get("/api/accounts")
 def list_accounts():
     return jsonify(
-        [_serialize_metadata(account) for account in _service().list_accounts()]
+        [_serialize_metadata(account) for account in _service().list_accounts(current_workspace())]
     )
 
 
@@ -447,17 +581,21 @@ def list_accounts():
 def import_accounts():
     try:
         imported = _service().import_accounts(
-            request.get_json(silent=True), current_app.config["IMPORT_LIMIT"]
+            request.get_json(silent=True),
+            current_app.config["IMPORT_LIMIT"],
+            current_workspace(),
         )
     except InvalidAccountPayload as error:
         return _invalid_payload_response(error)
+    except AccountWorkspaceConflict:
+        return jsonify(error="account belongs to another workspace"), 409
     return jsonify(imported=imported)
 
 
 @blueprint.post("/api/accounts/<int:account_id>/reveal")
 def reveal_account(account_id: int):
     try:
-        credentials = _service().reveal(account_id)
+        credentials = _service().reveal(account_id, current_workspace())
     except AccountNotFound:
         return _not_found_response()
     response = jsonify(
@@ -473,7 +611,9 @@ def reveal_account(account_id: int):
 @blueprint.post("/api/accounts/export")
 def export_accounts():
     try:
-        credentials = _service().export(current_app.config["EXPORT_LIMIT"])
+        credentials = _service().export(
+            current_app.config["EXPORT_LIMIT"], current_workspace()
+        )
     except ExportLimitError:
         return jsonify(error="request too large"), 413
 
@@ -510,7 +650,9 @@ def export_accounts():
 @blueprint.patch("/api/accounts/<int:account_id>")
 def update_account(account_id: int):
     try:
-        updated = _service().update_bound(account_id, request.get_json(silent=True))
+        updated = _service().update_bound(
+            account_id, request.get_json(silent=True), current_workspace()
+        )
     except InvalidAccountPayload as error:
         return _invalid_payload_response(error)
     except AccountNotFound:
@@ -521,7 +663,7 @@ def update_account(account_id: int):
 @blueprint.delete("/api/accounts/<int:account_id>")
 def delete_account(account_id: int):
     try:
-        _service().delete(account_id)
+        _service().delete(account_id, current_workspace())
     except AccountNotFound:
         return _not_found_response()
     return jsonify(deleted=True)
@@ -530,7 +672,9 @@ def delete_account(account_id: int):
 @blueprint.post("/api/accounts/delete-batch")
 def delete_accounts():
     try:
-        deleted = _service().delete_batch(request.get_json(silent=True))
+        deleted = _service().delete_batch(
+            request.get_json(silent=True), current_workspace()
+        )
     except InvalidAccountPayload as error:
         return _invalid_payload_response(error)
     except AccountNotFound:

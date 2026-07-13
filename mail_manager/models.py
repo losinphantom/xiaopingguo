@@ -31,6 +31,7 @@ class EncryptedAccount:
     password_ciphertext: str = field(repr=False)
     client_id: str
     refresh_token_ciphertext: str = field(repr=False)
+    workspace_id: str = "admin"
 
 
 @dataclass(frozen=True)
@@ -39,6 +40,7 @@ class EncryptedCredentials:
     password_ciphertext: str = field(repr=False)
     client_id: str
     refresh_token_ciphertext: str = field(repr=False)
+    workspace_id: str = "admin"
 
 
 @dataclass(frozen=True)
@@ -70,3 +72,4 @@ class AccountSummary:
 class RefreshClaim:
     client_id: str
     refresh_token_ciphertext: str = field(repr=False)
+    workspace_id: str = "admin"

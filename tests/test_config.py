@@ -1,6 +1,7 @@
 import traceback
 from dataclasses import FrozenInstanceError
 from ipaddress import ip_network
+import json
 
 import pytest
 
@@ -123,6 +124,34 @@ def test_settings_reject_non_origin_public_urls(origin):
     with pytest.raises(ValueError, match="PUBLIC_ORIGIN"):
         Settings.from_mapping(mapping)
 
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ("{", "JSON object"),
+        (json.dumps({"admin": "workspace-password-long-enough"}), "workspace ids"),
+        (
+            json.dumps(
+                {
+                    "team-a": "shared-workspace-password",
+                    "team-b": "shared-workspace-password",
+                }
+            ),
+            "unique",
+        ),
+        (
+            json.dumps(
+                {"team-a": VALID_MAPPING["ACCESS_PASSWORD"]}
+            ),
+            "differ",
+        ),
+    ],
+)
+def test_settings_reject_invalid_workspace_key_configuration(value, message):
+    with pytest.raises(ValueError, match=message):
+        Settings.from_mapping(
+            {**VALID_MAPPING, "WORKSPACE_KEYS_JSON": value}
+        )
 
 def test_from_environ_reads_runtime_settings(monkeypatch):
     for key, value in VALID_MAPPING.items():
