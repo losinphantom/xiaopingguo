@@ -90,7 +90,7 @@ def test_graph_client_exposes_fixed_microsoft_endpoints():
         graph.GraphClient(timeout=None)
 
 
-def test_refresh_posts_only_the_fixed_consumer_oauth_form(requests_mock):
+def test_refresh_preserves_the_token_original_scope_grant(requests_mock):
     session = requests.Session()
     requests_mock.post(
         graph.TOKEN_URL,
@@ -107,7 +107,6 @@ def test_refresh_posts_only_the_fixed_consumer_oauth_form(requests_mock):
         "client_id": ["client-id"],
         "grant_type": ["refresh_token"],
         "refresh_token": ["refresh-old"],
-        "scope": ["offline_access openid profile Mail.Read"],
     }
 
 
@@ -417,6 +416,47 @@ def test_list_messages_uses_bounded_query_and_preserves_graph_dictionaries(
         "$select": [
             "id,subject,from,receivedDateTime,body,bodyPreview",
         ],
+    }
+
+
+def test_list_messages_supports_legacy_outlook_access_tokens(requests_mock):
+    legacy_access_token = "opaque-" + ("x" * 600)
+    requests_mock.get(
+        f"{graph.OUTLOOK_BASE}/me/mailfolders/inbox/messages",
+        json={
+            "value": [
+                {
+                    "Id": "message-1",
+                    "Subject": "Subject",
+                    "From": {
+                        "EmailAddress": {"Address": "sender@example.test"}
+                    },
+                    "ReceivedDateTime": "2026-07-13T00:00:00Z",
+                    "Body": {"ContentType": "HTML", "Content": "<p>Body</p>"},
+                    "BodyPreview": "Body",
+                }
+            ]
+        },
+    )
+
+    result = graph.GraphClient().list_messages(legacy_access_token, "inbox", 30)
+
+    assert result == [
+        {
+            "id": "message-1",
+            "subject": "Subject",
+            "from": {"emailAddress": {"address": "sender@example.test"}},
+            "receivedDateTime": "2026-07-13T00:00:00Z",
+            "body": {"contentType": "HTML", "content": "<p>Body</p>"},
+            "bodyPreview": "Body",
+        }
+    ]
+    request = requests_mock.last_request
+    assert request.headers["Authorization"] == f"Bearer {legacy_access_token}"
+    assert parse_qs(urlsplit(request.url).query) == {
+        "$top": ["30"],
+        "$orderby": ["ReceivedDateTime desc"],
+        "$select": ["Id,Subject,From,ReceivedDateTime,Body,BodyPreview"],
     }
 
 

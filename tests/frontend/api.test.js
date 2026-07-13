@@ -8,6 +8,19 @@ beforeEach(() => {
 });
 
 
+test("default fetch keeps the browser global receiver", async () => {
+  global.fetch = vi.fn(function () {
+    if (this !== globalThis) {
+      throw new TypeError("Illegal invocation");
+    }
+    return Promise.resolve(Response.json({ authenticated: false }));
+  });
+  const api = new ApiClient();
+
+  await expect(api.get("/api/check-auth")).resolves.toEqual({ authenticated: false });
+});
+
+
 test("state-changing requests send the in-memory CSRF token", async () => {
   fetch.mockResolvedValue(Response.json({ imported: 0 }));
   const api = new ApiClient({ csrfToken: "csrf-value", timeoutMs: 1000 });

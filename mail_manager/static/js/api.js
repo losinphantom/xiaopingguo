@@ -46,7 +46,7 @@ export class ApiClient extends EventTarget {
     }
     this.csrfToken = csrfToken;
     this.timeoutMs = timeoutMs;
-    this.fetchImpl = fetchImpl;
+    this.fetchImpl = fetchImpl.bind(globalThis);
     this.controllers = new Set();
   }
 

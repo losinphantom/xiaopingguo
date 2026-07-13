@@ -10,7 +10,7 @@ from mail_manager.models import MailManagerError
 
 TOKEN_URL = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
 GRAPH_BASE = "https://graph.microsoft.com/v1.0"
-OAUTH_SCOPE = "offline_access openid profile Mail.Read"
+OUTLOOK_BASE = "https://outlook.office.com/api/v2.0"
 MAX_RETRY_AFTER_SECONDS = 3600
 TOKEN_RESPONSE_MAX_BYTES = 64 * 1024
 GRAPH_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
@@ -161,7 +161,6 @@ class GraphClient:
                     "client_id": client_id,
                     "grant_type": "refresh_token",
                     "refresh_token": refresh_token,
-                    "scope": OAUTH_SCOPE,
                 },
                 timeout=REQUEST_TIMEOUT,
                 allow_redirects=False,
@@ -195,15 +194,32 @@ class GraphClient:
         ):
             raise ValueError("limit must be an integer from 1 to 100")
 
-        url = f"{GRAPH_BASE}/me/mailFolders/{folder}/messages"
-        params = {
-            "$top": min(50, limit),
-            "$orderby": "receivedDateTime desc",
-            "$select": "id,subject,from,receivedDateTime,body,bodyPreview",
-        }
+        outlook_api = _is_legacy_outlook_token(access_token)
+        if outlook_api:
+            url = f"{OUTLOOK_BASE}/me/mailfolders/{folder}/messages"
+            params = {
+                "$top": min(50, limit),
+                "$orderby": "ReceivedDateTime desc",
+                "$select": "Id,Subject,From,ReceivedDateTime,Body,BodyPreview",
+            }
+            trusted_hostname = "outlook.office.com"
+            trusted_path_prefix = "/api/v2.0/"
+        else:
+            url = f"{GRAPH_BASE}/me/mailFolders/{folder}/messages"
+            params = {
+                "$top": min(50, limit),
+                "$orderby": "receivedDateTime desc",
+                "$select": "id,subject,from,receivedDateTime,body,bodyPreview",
+            }
+            trusted_hostname = "graph.microsoft.com"
+            trusted_path_prefix = "/v1.0/"
         messages = []
         remaining_total_bytes = GRAPH_TOTAL_MAX_BYTES
-        _, initial_url_key = _trusted_next_link(url)
+        _, initial_url_key = _trusted_next_link(
+            url,
+            hostname=trusted_hostname,
+            path_prefix=trusted_path_prefix,
+        )
         seen_urls = {initial_url_key}
         page_count = 0
         while page_count < limit:
@@ -228,6 +244,10 @@ class GraphClient:
                 raise UpstreamProtocolError(
                     "Microsoft Graph returned an invalid message page"
                 ) from None
+            if outlook_api:
+                page_messages = [
+                    _outlook_message_to_graph(message) for message in page_messages
+                ]
             if not page_messages:
                 return messages
 
@@ -246,7 +266,11 @@ class GraphClient:
                 raise UpstreamProtocolError(
                     "Microsoft Graph pagination exceeded the total size limit"
                 ) from None
-            trusted_next_link, next_link_key = _trusted_next_link(next_link)
+            trusted_next_link, next_link_key = _trusted_next_link(
+                next_link,
+                hostname=trusted_hostname,
+                path_prefix=trusted_path_prefix,
+            )
             if next_link_key in seen_urls:
                 raise UpstreamProtocolError(
                     "Microsoft Graph returned a repeated next link"
@@ -263,7 +287,44 @@ class GraphClient:
         return value.strip()
 
 
-def _trusted_next_link(value):
+def _is_legacy_outlook_token(access_token):
+    return len(access_token) > 512 and "." not in access_token
+
+
+def _outlook_message_to_graph(message):
+    if not isinstance(message, Mapping):
+        return message
+    sender = message.get("From")
+    if isinstance(sender, Mapping):
+        email_address = sender.get("EmailAddress")
+        if isinstance(email_address, Mapping):
+            sender = {
+                "emailAddress": {
+                    "address": email_address.get("Address"),
+                }
+            }
+    body = message.get("Body")
+    if isinstance(body, Mapping):
+        body = {
+            "contentType": body.get("ContentType"),
+            "content": body.get("Content"),
+        }
+    return {
+        "id": message.get("Id"),
+        "subject": message.get("Subject"),
+        "from": sender,
+        "receivedDateTime": message.get("ReceivedDateTime"),
+        "body": body,
+        "bodyPreview": message.get("BodyPreview"),
+    }
+
+
+def _trusted_next_link(
+    value,
+    *,
+    hostname="graph.microsoft.com",
+    path_prefix="/v1.0/",
+):
     if (
         not isinstance(value, str)
         or value != value.strip()
@@ -273,7 +334,7 @@ def _trusted_next_link(value):
         raise UpstreamProtocolError("Microsoft Graph returned an unsafe next link")
     try:
         parsed = urlsplit(value)
-        hostname = parsed.hostname
+        parsed_hostname = parsed.hostname
         port = parsed.port
     except (UnicodeError, ValueError):
         raise UpstreamProtocolError(
@@ -281,7 +342,7 @@ def _trusted_next_link(value):
         ) from None
     if (
         parsed.scheme != "https"
-        or hostname != "graph.microsoft.com"
+        or parsed_hostname != hostname
         or port not in {None, 443}
         or parsed.username is not None
         or parsed.password is not None
@@ -316,7 +377,7 @@ def _trusted_next_link(value):
         )
         or any(segment in {".", ".."} for segment in path_segments)
         or posixpath.normpath(decoded_path) != decoded_path
-        or not decoded_path.startswith("/v1.0/")
+        or not decoded_path.startswith(path_prefix)
     ):
         raise UpstreamProtocolError(
             "Microsoft Graph returned an unsafe next link"
@@ -324,6 +385,6 @@ def _trusted_next_link(value):
 
     canonical_path = quote(decoded_path, safe="/!$&'()*+,-.:;=@_~")
     canonical_url = urlunsplit(
-        ("https", "graph.microsoft.com", canonical_path, parsed.query, "")
+        ("https", hostname, canonical_path, parsed.query, "")
     )
     return value, canonical_url
