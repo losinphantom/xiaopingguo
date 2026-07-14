@@ -104,6 +104,12 @@ export function renderMailList(parent, messages) {
 }
 
 
+export function renderMailError(parent, message) {
+  parent.replaceChildren();
+  parent.append(element("p", "empty-state mail-load-error", message));
+}
+
+
 export function renderMailDetail(parent, message) {
   parent.replaceChildren();
   if (!message) {

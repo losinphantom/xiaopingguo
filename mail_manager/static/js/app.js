@@ -3,6 +3,7 @@ import { paginate } from "./pagination.js";
 import {
   renderAccountRows,
   renderMailDetail,
+  renderMailError,
   renderMailList,
   setStatus,
 } from "./render.js";
@@ -181,7 +182,11 @@ function closeDialog(dialog) {
 
 
 function errorMessage(error) {
-  return error instanceof Error ? error.message : "请求失败";
+  const message = error instanceof Error ? error.message : "请求失败";
+  if (message === "account token invalid") {
+    return "邮箱 Token 无效，请重新导入";
+  }
+  return message;
 }
 
 
@@ -516,7 +521,14 @@ export function bootstrap(doc = document, api = new ApiClient()) {
         renderMailPage();
         doc.querySelector("#mail-account").textContent = account.email;
         showDialog(mailDialog);
-        await run(refreshMail, "邮件已载入");
+        try {
+          await run(refreshMail, "邮件已载入");
+        } catch (error) {
+          if (activeAccountId === id) {
+            renderMailError(mailList, errorMessage(error));
+            renderMailDetail(mailDetail, null);
+          }
+        }
       } else if (button.dataset.action === "toggle-bound") {
         await run(
           () => updateBound({ api, state, id, bound: !account.bound }),

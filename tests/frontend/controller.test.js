@@ -208,6 +208,26 @@ test("switching mailboxes clears the previous account before the next response",
 });
 
 
+test("mailbox token failures are shown inside the mail dialog", async () => {
+  const api = await loadPage();
+  api.post.mockImplementation(async (path) => {
+    if (path === "/api/accounts/7/mail") {
+      throw new Error("account token invalid");
+    }
+    throw new Error(`unexpected POST ${path}`);
+  });
+
+  document.querySelector('[data-action="mail"]').click();
+
+  await vi.waitFor(() => {
+    expect(document.querySelector(".mail-load-error")?.textContent).toBe(
+      "邮箱 Token 无效，请重新导入",
+    );
+  });
+  expect(document.querySelector(".mail-subject")).toBeNull();
+});
+
+
 test("an oversized import file is rejected before file.text is called", async () => {
   const api = await loadPage();
   const readText = vi.fn();
