@@ -511,6 +511,9 @@ export function bootstrap(doc = document, api = new ApiClient()) {
         activeAccountId = id;
         activeFolder = "inbox";
         verifyRequestVersion += 1;
+        mailMessages = [];
+        mailPage = 1;
+        renderMailPage();
         doc.querySelector("#mail-account").textContent = account.email;
         showDialog(mailDialog);
         await run(refreshMail, "邮件已载入");

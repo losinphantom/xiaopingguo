@@ -165,6 +165,49 @@ test("a stale mailbox response cannot replace the newly selected folder", async 
 });
 
 
+test("switching mailboxes clears the previous account before the next response", async () => {
+  const api = new FakeApi();
+  api.get.mockImplementation(async (path) => {
+    if (path === "/api/check-auth") {
+      return { authenticated: true, csrfToken: "csrf-value" };
+    }
+    if (path === "/api/accounts") {
+      return [
+        { id: 7, email: "first@example.com", bound: false, tokenValid: true },
+        { id: 8, email: "second@example.com", bound: false, tokenValid: true },
+      ];
+    }
+    throw new Error(`unexpected GET ${path}`);
+  });
+  let resolveSecond;
+  api.post.mockImplementation(async (path) => {
+    if (path === "/api/accounts/7/mail") {
+      return [{ id: "first", subject: "First mailbox", sender: "a@example.com" }];
+    }
+    if (path === "/api/accounts/8/mail") {
+      return new Promise((resolve) => {
+        resolveSecond = resolve;
+      });
+    }
+    throw new Error(`unexpected POST ${path}`);
+  });
+  await mountPage(api);
+  await vi.waitFor(() => expect(document.querySelectorAll('[data-action="mail"]')).toHaveLength(2));
+
+  document.querySelector('[data-account-id="7"] [data-action="mail"]').click();
+  await vi.waitFor(() => {
+    expect(document.querySelector(".mail-subject")?.textContent).toBe("First mailbox");
+  });
+
+  document.querySelector('[data-account-id="8"] [data-action="mail"]').click();
+  await vi.waitFor(() => expect(resolveSecond).toBeTypeOf("function"));
+
+  expect(document.querySelector("#mail-account").textContent).toBe("second@example.com");
+  expect(document.querySelector(".mail-subject")).toBeNull();
+  resolveSecond([]);
+});
+
+
 test("an oversized import file is rejected before file.text is called", async () => {
   const api = await loadPage();
   const readText = vi.fn();

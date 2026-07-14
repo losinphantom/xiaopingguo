@@ -589,6 +589,17 @@ def test_list_messages_maps_invalid_grant_body_to_protocol_error(requests_mock):
     assert not isinstance(captured.value, graph.InvalidGrant)
 
 
+def test_list_messages_maps_rejected_access_token_to_account_error(requests_mock):
+    requests_mock.get(
+        f"{graph.GRAPH_BASE}/me/mailFolders/inbox/messages",
+        status_code=401,
+        json={"error": {"code": "InvalidAuthenticationToken"}},
+    )
+
+    with pytest.raises(graph.AccessTokenRejected):
+        graph.GraphClient().list_messages("access-secret", "inbox", 10)
+
+
 def test_list_messages_does_not_read_a_400_response_body():
     response = InfiniteResponse(status_code=400)
 

@@ -586,6 +586,7 @@ def test_random_unbound_uses_five_safe_candidates_and_returns_metadata_only():
     ("error", "status", "retry_after"),
     [
         (graph.InvalidGrant("refresh-secret"), 409, None),
+        (graph.AccessTokenRejected("access-secret"), 409, None),
         (graph.UpstreamProtocolError("access-secret"), 502, None),
         (graph.UpstreamUnavailable("access-secret"), 503, None),
         (graph.UpstreamRateLimited(19), 429, "19"),

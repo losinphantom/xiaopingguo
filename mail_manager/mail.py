@@ -24,6 +24,7 @@ from mail_manager import db
 from mail_manager.auth import ADMIN_ACCESS, WorkspaceAccess, current_workspace
 from mail_manager.crypto import CredentialCipher
 from mail_manager.graph import (
+    AccessTokenRejected,
     GraphClient,
     InvalidGrant,
     UpstreamProtocolError,
@@ -736,7 +737,7 @@ def _invalid_response():
 def _error_response(error):
     if isinstance(error, (MailAccountNotFound, VerificationCodeNotFound, NoUnboundAccount)):
         return jsonify(error="not found"), 404
-    if isinstance(error, (InvalidGrant, TokenInvalid)):
+    if isinstance(error, (AccessTokenRejected, InvalidGrant, TokenInvalid)):
         return jsonify(error="account token invalid"), 409
     if isinstance(error, RefreshBusy):
         response = jsonify(error="account refresh busy")
@@ -759,6 +760,7 @@ def _error_response(error):
 _EXPECTED_ERRORS = (
     MailAccountNotFound,
     TokenInvalid,
+    AccessTokenRejected,
     RefreshBusy,
     VerificationCodeNotFound,
     NoUnboundAccount,

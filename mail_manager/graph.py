@@ -27,6 +27,10 @@ class InvalidGrant(GraphClientError):
     pass
 
 
+class AccessTokenRejected(GraphClientError):
+    pass
+
+
 class UpstreamRateLimited(GraphClientError):
     def __init__(self, retry_after=None):
         self.retry_after = retry_after
@@ -124,6 +128,9 @@ def _raise_for_upstream_status(response, *, oauth):
     if 500 <= response.status_code < 600:
         _close_response(response)
         raise UpstreamUnavailable("Microsoft Graph is unavailable") from None
+    if not oauth and response.status_code in {401, 403}:
+        _close_response(response)
+        raise AccessTokenRejected("Microsoft access token was rejected") from None
     if 400 <= response.status_code < 500:
         if oauth and response.status_code == 400:
             return
